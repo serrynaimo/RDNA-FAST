@@ -44,6 +44,7 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/wmma-gemm.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -259,7 +260,8 @@ static bool ggml_cuda_mmvq_fuses_columns(const ggml_tensor * tensor, const int c
         return v == nullptr || atoi(v) != 0;
     }();
     return enabled && (GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && tensor->op == GGML_OP_MUL_MAT &&
-           ggml_cuda_should_use_mmvq(tensor->src[0]->type, cc, tensor->src[1]->ne[1]);
+           ggml_cuda_should_use_mmvq(tensor->src[0]->type, cc, tensor->src[1]->ne[1]) &&
+           !ggml_cuda_should_use_mmq_few(tensor->src[0], tensor->src[1], cc); // few-row MMQ takes these in ggml_cuda_mul_mat
 #else
     GGML_UNUSED_VARS(tensor, cc);
     return false;
@@ -475,6 +477,10 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int64_t ncols     = is_id ? y->ne[2]    : y->ne[1];
     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
+    // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat
+    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, cc)) {
+        return false;
+    }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
         return false;
     }
