@@ -54,6 +54,7 @@
 #include "ggml-cuda/situ.cuh"
 #include "ggml-cuda/depth-mix.cuh"
 #include "ggml-cuda/conv-chain.cuh"
+#include "ggml-cuda/inkling2.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
 #include "ggml-cuda/out-prod.cuh"
@@ -1893,6 +1894,311 @@ static int ggml_cuda_match_idx_relu_sum(const ggml_cgraph * g, int i, ggml_cuda_
     return count;
 }
 
+// fused op chains of the Inkling 2 graph (upstream #33060: inkling2.cuh, ggml_cuda_op_l2_clip)
+// [RDNA-FAST] the L2 clip and the loop controller, matched on our graph (TAG_INKLING_FOLDS) as well as on vanilla's
+
+static bool ggml_cuda_inkling_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    const ggml_tensor * ab = a->view_src ? a->view_src : a;
+    const ggml_tensor * bb = b->view_src ? b->view_src : b;
+    const char * a1 = a0 + (ab->buffer ? ggml_backend_buft_get_alloc_size(ab->buffer->buft, a) : ggml_nbytes(a));
+    const char * b1 = b0 + (bb->buffer ? ggml_backend_buft_get_alloc_size(bb->buffer->buft, b) : ggml_nbytes(b));
+    return a0 < b1 && b0 < a1;
+}
+
+// a dimension of src broadcasts to dst if it is 1 or equal
+static bool ggml_cuda_inkling_bcast_to(const ggml_tensor * src, const ggml_tensor * dst, int first_dim) {
+    for (int d = first_dim; d < GGML_MAX_DIMS; ++d) {
+        if (src->ne[d] != 1 && src->ne[d] != dst->ne[d]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// [MUL by a per-column weight] -> L2_NORM [-> SCALE] [-> MUL by a per-channel/sample factor]
+// [RDNA-FAST] the SCALE is optional: our clips end in the L2_NORM (norm_floor, the scale joins the weights after it), Q and
+// R of the full-attention layers then multiply by tau; upstream's form (vanilla graph, its test) has the SCALE
+static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * node  = cgraph->nodes[i];
+    const bool          has_w = node->op == GGML_OP_MUL;
+    if (!has_w && node->op != GGML_OP_L2_NORM) {
+        return 0;
+    }
+
+    const ggml_tensor * x = node->src[0];
+    const ggml_tensor * w = has_w ? node->src[1] : nullptr;
+    if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    if (has_w && (!ggml_are_same_shape(x, node) || w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) ||
+                  w->ne[0] != x->ne[0] || !ggml_cuda_inkling_bcast_to(w, x, 1))) {
+        return 0;
+    }
+
+    for (const bool has_s : { true, false }) {
+        for (const bool has_f : { true, false }) {
+            ggml_op ops[4];
+            int     n = 0;
+            if (has_w) {
+                ops[n++] = GGML_OP_MUL;
+            }
+            const int l2_at = n;
+            ops[n++] = GGML_OP_L2_NORM;
+            if (has_s) {
+                ops[n++] = GGML_OP_SCALE;
+            }
+            if (has_f) {
+                ops[n++] = GGML_OP_MUL;
+            }
+            // a lone L2_NORM is not a fusion
+            if (n < 2 || !ggml_can_fuse(cgraph, i, ops, n)) {
+                continue;
+            }
+
+            const ggml_tensor * l2  = cgraph->nodes[i + l2_at];
+            const ggml_tensor * sc  = has_s ? cgraph->nodes[i + l2_at + 1] : nullptr;
+            const ggml_tensor * pre = has_s ? sc : l2;
+            ggml_tensor *       dst = cgraph->nodes[i + n - 1];
+            const ggml_tensor * f   = nullptr;
+
+            if (l2->type != GGML_TYPE_F32 || (has_w && l2->src[0] != node) || (sc && (sc->type != GGML_TYPE_F32 || sc->src[0] != l2)) ||
+                !ggml_is_contiguous(dst) || dst->type != GGML_TYPE_F32) {
+                continue;
+            }
+            if (has_f) {
+                f = dst->src[1];
+                if (dst->src[0] != pre || f->type != GGML_TYPE_F32 || f->ne[0] != 1 || f->ne[1] != 1 ||
+                    !ggml_cuda_inkling_bcast_to(f, dst, 2)) {
+                    continue;
+                }
+            }
+
+            // a block reads its row before it writes it, so dst may be x itself but must not overlap it otherwise
+            const bool x_in_place = x->data == dst->data && ggml_is_contiguous(x);
+            if ((!x_in_place && ggml_cuda_inkling_overlap(x, dst)) || (w && ggml_cuda_inkling_overlap(w, dst)) ||
+                (f && ggml_cuda_inkling_overlap(f, dst))) {
+                continue;
+            }
+
+            ggml_cuda_op_l2_clip(*cuda_ctx, x, w, l2, sc, f, dst);
+            return n - 1;
+        }
+    }
+
+    return 0;
+}
+
+static bool ggml_cuda_inkling_is_view(const ggml_tensor * t) {
+    return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE ||
+           t->op == GGML_OP_NONE;
+}
+
+// a [n, T] float tensor with contiguous rows, its row stride in elements
+static bool ggml_cuda_loop_ctrl_rows(const ggml_tensor * t, int64_t n, int64_t T, int64_t & s1) {
+    if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[0] != n || t->ne[1] != T || t->ne[2] != 1 || t->ne[3] != 1 ||
+        t->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+    s1 = t->nb[1]/sizeof(float);
+    return true;
+}
+
+// loop controller of Inkling 2, from the CONCAT of the gate inputs to the final ADD:
+//   ours:    CONCAT(norm(cur), norm(msg), dim 0) -> MUL_MAT(down) -> MUL_MAT(gain|forget stacked) -> VIEW -> TANH -> MUL(cur)
+//            -> SUB(cur), VIEW -> TANH -> MUL(msg) -> ADD; the norms are shared nodes before it (TAG_INKLING_FOLDS)
+//   vanilla: CONCAT(cur, msg, dim 1) -> RMS_NORM -> RESHAPE -> MUL_MAT(down) -> MUL_MAT(forget) -> TANH -> MUL(cur)
+//            -> SUB(cur), MUL_MAT(gain) -> TANH -> MUL(msg) -> ADD (also ours with separate gain and forget weights)
+static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int     n_nodes = cgraph->n_nodes;
+    ggml_tensor * cc      = cgraph->nodes[i];
+    if (cc->op != GGML_OP_CONCAT || cc->type != GGML_TYPE_F32 || !ggml_is_contiguous(cc)) {
+        return 0;
+    }
+    const int dim = ggml_get_op_params_i32(cc, 0);
+    if (dim != 0 && dim != 1) {
+        return 0;
+    }
+
+    int j = i + 1;
+    auto next_op = [&]() -> ggml_tensor * {
+        while (j < n_nodes && ggml_cuda_inkling_is_view(cgraph->nodes[j])) {
+            ++j;
+        }
+        return j < n_nodes ? cgraph->nodes[j++] : nullptr;
+    };
+
+    ggml_cuda_loop_ctrl_args p = {};
+
+    // the gate input: [a; b] of [n, T] each
+    const ggml_tensor * a = cc->src[0];
+    const ggml_tensor * b = cc->src[1];
+    const ggml_tensor * gate_in = cc;
+    if (dim == 1) {
+        // vanilla: the rows of cur and msg as [n, 1, T], normalized together
+        if (a->op != GGML_OP_RESHAPE || b->op != GGML_OP_RESHAPE || a->ne[1] != 1 || b->ne[1] != 1) {
+            return 0;
+        }
+        a = a->src[0];
+        b = b->src[0];
+        ggml_tensor * nrm = next_op();
+        if (!nrm || nrm->op != GGML_OP_RMS_NORM || nrm->src[0] != cc) {
+            return 0;
+        }
+        p.norm = true;
+        p.eps  = ggml_get_op_params_f32(nrm, 0);
+        gate_in = nrm;
+    }
+    const int64_t n = a->ne[0];
+    const int64_t T = a->ne[1];
+    if (n < 1 || T < 1 || T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS || !ggml_cuda_loop_ctrl_rows(a, n, T, p.a_s1) ||
+        !ggml_cuda_loop_ctrl_rows(b, n, T, p.b_s1)) {
+        return 0;
+    }
+
+    // the down projection of the (normalized) gate input
+    ggml_tensor * down = next_op();
+    if (!down || down->op != GGML_OP_MUL_MAT || down->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * wd = down->src[0];
+    {
+        const ggml_tensor * in = down->src[1];
+        while (in && in->op == GGML_OP_RESHAPE) {
+            in = in->src[0];
+        }
+        if (in != gate_in) {
+            return 0;
+        }
+    }
+    const int64_t rank = wd->ne[1];
+    if (wd->type != GGML_TYPE_F32 || !ggml_is_contiguous(wd) || wd->ne[0] != 2*n || wd->ne[2] != 1 || wd->ne[3] != 1 ||
+        down->ne[0] != rank || down->ne[1] != T || rank < 1) {
+        return 0;
+    }
+
+    // forget (and with the stacked weight gain) projection, then cur - tanh(forget)*cur
+    ggml_tensor * mm1 = next_op();
+    if (!mm1 || mm1->op != GGML_OP_MUL_MAT || mm1->src[1] != down || mm1->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * w1      = mm1->src[0];
+    const bool          stacked = w1->ne[1] == 2*n;
+    if (w1->type != GGML_TYPE_F32 || !ggml_is_contiguous(w1) || w1->ne[0] != rank || (w1->ne[1] != n && !stacked) ||
+        w1->ne[2] != 1 || w1->ne[3] != 1) {
+        return 0;
+    }
+
+    // the row of the projection a TANH reads: 0 (rows [0, n) of the weight) or n with the stacked weight
+    auto tanh_rows = [&](const ggml_tensor * th, const ggml_tensor * mm, const ggml_tensor * w, const float *& wp) -> bool {
+        if (th->op != GGML_OP_UNARY || ggml_get_unary_op(th) != GGML_UNARY_OP_TANH || th->type != GGML_TYPE_F32) {
+            return false;
+        }
+        const ggml_tensor * v = th->src[0];
+        size_t off = 0;
+        if (v != mm) {
+            if (!stacked || v->op != GGML_OP_VIEW || v->view_src != mm || v->ne[0] != n || v->ne[1] != T || v->nb[1] != mm->nb[1]) {
+                return false;
+            }
+            off = v->view_offs;
+            if (off != 0 && off != (size_t) n*sizeof(float)) {
+                return false;
+            }
+        } else if (stacked) {
+            return false;
+        }
+        wp = (const float *) ((const char *) w->data + (off/sizeof(float))*w->nb[1]);
+        return true;
+    };
+
+    ggml_tensor * th_f = next_op();
+    if (!th_f || !tanh_rows(th_f, mm1, w1, p.wf)) {
+        return 0;
+    }
+    ggml_tensor * mul_f = next_op();
+    ggml_tensor * sub   = next_op();
+    if (!mul_f || !sub || mul_f->op != GGML_OP_MUL || mul_f->src[0] != th_f || sub->op != GGML_OP_SUB ||
+        sub->src[0] != mul_f->src[1] || sub->src[1] != mul_f) {
+        return 0;
+    }
+    const ggml_tensor * cur = sub->src[0];
+
+    // gain: the other half of the stacked product, or its own projection
+    const ggml_tensor * mm2 = mm1;
+    const ggml_tensor * w2  = w1;
+    ggml_tensor * th_g = next_op();
+    if (th_g && !stacked) {
+        if (th_g->op != GGML_OP_MUL_MAT || th_g->src[1] != down || th_g->type != GGML_TYPE_F32) {
+            return 0;
+        }
+        mm2 = th_g;
+        w2  = th_g->src[0];
+        if (w2->type != GGML_TYPE_F32 || !ggml_is_contiguous(w2) || w2->ne[0] != rank || w2->ne[1] != n || w2->ne[2] != 1 || w2->ne[3] != 1) {
+            return 0;
+        }
+        th_g = next_op();
+    }
+    if (!th_g || !tanh_rows(th_g, mm2, w2, p.wg) || (stacked && th_g->src[0]->view_offs == th_f->src[0]->view_offs)) {
+        return 0;
+    }
+    ggml_tensor * mul_g = next_op();
+    ggml_tensor * dst   = next_op();
+    if (!mul_g || !dst || mul_g->op != GGML_OP_MUL || mul_g->src[0] != th_g || dst->op != GGML_OP_ADD ||
+        dst->src[0] != sub || dst->src[1] != mul_g || dst->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * msg = mul_g->src[1];
+    const int end = j - 1;
+
+    if (!ggml_cuda_loop_ctrl_rows(cur, n, T, p.cur_s1) || !ggml_cuda_loop_ctrl_rows(msg, n, T, p.msg_s1) ||
+        !ggml_cuda_loop_ctrl_rows(dst, n, T, p.dst_s1)) {
+        return 0;
+    }
+
+    // every node of the chain but the output is used inside it only
+    for (int k = i; k < end; ++k) {
+        const ggml_tensor * nd = cgraph->nodes[k];
+        if (nd->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return 0;
+        }
+        int uses = 0;
+        for (int l = k + 1; l <= end; ++l) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                uses += cgraph->nodes[l]->src[s] == nd;
+            }
+        }
+        if (uses != ggml_node_get_use_count(cgraph, k)) {
+            return 0;
+        }
+    }
+
+    // the second kernel reads cur and msg at (t, i) right before it writes dst there, so dst may be either exactly; the
+    // first kernel reads a and b before the second runs
+    const std::pair<const ggml_tensor *, int64_t> reads[] = { { cur, p.cur_s1 }, { msg, p.msg_s1 } };
+    for (const auto & [src, s1] : reads) {
+        if (ggml_cuda_inkling_overlap(src, dst) && !(src->data == dst->data && s1 == p.dst_s1)) {
+            return 0;
+        }
+    }
+
+    p.a     = (const float *) a->data;
+    p.b     = (const float *) b->data;
+    p.cur   = (const float *) cur->data;
+    p.msg   = (const float *) msg->data;
+    p.wd    = (const float *) wd->data;
+    p.wd_s1 = wd->nb[1]/sizeof(float);
+    p.wg_s1 = w2->nb[1]/sizeof(float);
+    p.wf_s1 = w1->nb[1]/sizeof(float);
+    p.dst   = (float *) dst->data;
+    p.n     = (int) n;
+    p.rank  = (int) rank;
+    p.T     = (int) T;
+
+    ggml_cuda_op_loop_ctrl(*cuda_ctx, p);
+    return end - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // ROCmFPX: bisection aid, GGML_CUDA_FUSE_MASK=<bits> keeps only the selected fusion groups
     static const unsigned fuse_mask0 = [] {
@@ -1905,6 +2211,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }();
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // [TAG_INKLING_FUSIONS] upstream #33060: Inkling 2's loop controller (decode, up to 8 tokens: the down, gain and
+    // forget products, the tanhs and the mix in two kernels) and its L2 clips (weight, norm, tau in one kernel)
+    if (node->op == GGML_OP_CONCAT) {
+        static const bool loop_ctrl_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_LOOP_CTRL_FUSION");
+        const int n_fused = loop_ctrl_disabled ? 0 : ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
+    if (node->op == GGML_OP_MUL || node->op == GGML_OP_L2_NORM) {
+        static const bool l2_clip_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_L2_CLIP_FUSION");
+        const int n_fused = l2_clip_disabled ? 0 : ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
 
     // [TAG_INKLING_FUSIONS] from unslothai/llama.cpp #402 and #412 (MIT): Inkling 2's SiTU gate, the tanh-mul-sub/add
     // of its loop controllers and its normalized router weights, each one kernel rounding like the separate ones
