@@ -8186,6 +8186,7 @@ struct test_topk_moe : public test_case {
     const bool bias_probs;
     const MoeGatingFunc gating_func;
     const float scale_w;
+    const float norm_eps; // > 0: the weight sum gets SCALE(1, norm_eps) instead of the clamp (Inkling 2, DeepSeek-V4.1)
     ggml_tensor * weights {};
     ggml_tensor * selected_experts {};
 
@@ -8194,17 +8195,22 @@ struct test_topk_moe : public test_case {
                   bool                   with_norm       = false,
                   bool                   bias_probs      = false,
                   MoeGatingFunc          gating_func     = GATING_FUNC_SOFTMAX,
-                  float                  scale_w         = 0.0f) :
+                  float                  scale_w         = 0.0f,
+                  float                  norm_eps        = 0.0f) :
         ne(ne),
         n_expert_used(n_expert_used),
         with_norm(with_norm),
         bias_probs(bias_probs),
         gating_func(gating_func),
-        scale_w(scale_w) {
+        scale_w(scale_w),
+        norm_eps(norm_eps) {
         GGML_ASSERT(n_expert_used <= ne[0]);
     }
 
-    std::string vars() override { return VARS_TO_STR6(ne, n_expert_used, with_norm, bias_probs, gating_func, scale_w); }
+    std::string vars() override {
+        std::string s = VARS_TO_STR6(ne, n_expert_used, with_norm, bias_probs, gating_func, scale_w);
+        return norm_eps > 0.0f ? s + "," + VARS_TO_STR1(norm_eps) : s;
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -8249,7 +8255,8 @@ struct test_topk_moe : public test_case {
             ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]
             ggml_set_name(weights_sum, "weights_sum");
 
-            weights_sum = ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
+            weights_sum = norm_eps > 0.0f ? ggml_scale_bias(ctx, weights_sum, 1.0f, norm_eps)
+                                          : ggml_clamp(ctx, weights_sum, 6.103515625e-5, INFINITY);
             weights = ggml_div(ctx, weights, weights_sum); // [n_expert_used, n_tokens]
             weights = ggml_reshape_3d(ctx, weights, 1, n_expert_used, n_tokens);
         }
@@ -14137,6 +14144,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_topk_moe({32, 8, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
                     test_cases.emplace_back(new test_topk_moe({32, 9, 1, 1}, 8, with_norm, bias_probs, gate, scale_w));
                 }
+            }
+        }
+    }
+
+    // the weight sum with an additive bias (SCALE with scale 1) instead of the clamp: Inkling 2 (128 experts, 8 used,
+    // sigmoid + expert bias), DeepSeek-V4.1 (384, 6)
+    for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID}) {
+        for (float norm_eps : {1e-6f, 0.25f}) {
+            for (float scale_w : {0.0f, 2.5f}) {
+                test_cases.emplace_back(new test_topk_moe({128,   1, 1, 1}, 8, true, true,  gate, scale_w, norm_eps));
+                test_cases.emplace_back(new test_topk_moe({128,  22, 1, 1}, 8, true, true,  gate, scale_w, norm_eps));
+                test_cases.emplace_back(new test_topk_moe({128, 512, 1, 1}, 8, true, false, gate, scale_w, norm_eps));
+                test_cases.emplace_back(new test_topk_moe({384,   8, 1, 1}, 6, true, true,  gate, scale_w, norm_eps));
             }
         }
     }
