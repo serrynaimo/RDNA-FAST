@@ -177,6 +177,7 @@ class Keys:
         SELECTOR_TOP_K                    = "{arch}.selector_top_k"
         DSPINE_TOP_K                      = "{arch}.dspine_top_k"  # [TAG_DSPINE] refinement width K
         DSPINE_EPS                        = "{arch}.dspine_eps"    # [TAG_DSPINE] code-bridge read/code epsilon
+        SELECTOR_SOFTCAP_AFTER_CORRECTION = "{arch}.selector_softcap_after_correction"
         SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
         HAS_MARKOV_CONTEXT                = "{arch}.has_markov_context"
