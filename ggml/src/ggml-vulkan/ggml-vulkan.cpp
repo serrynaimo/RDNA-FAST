@@ -8113,6 +8113,15 @@ static bool ggml_vk_mul_mat_id_tiled(ggml_backend_vk_context * ctx, vk_context& 
     return true;
 }
 
+// [TAG_VK_MOE_Q8_SMALL_N] MUL_MAT_ID batches of up to 32 tokens on RDNA3: the tile selector picks the small tile there,
+// which is the slow one for Q8_1 activations. Measured on an RX 7900 XT (128 experts x 8 used, m 768 and 32 x 4,
+// m 1792, k 2048, 16-32 tokens): the medium tile is 15-25% faster than the small one for q4_0 / q4_K / iq4_xs and level
+// with or up to 10% faster than the f16 path; Q8_0 weights stay faster on the f16 path there (8-11%). From 33 tokens
+// the selector already picks the medium tile.
+static bool ggml_vk_moe_rdna3_small_batch(const vk_device & device, uint64_t n_tokens) {
+    return device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3 && !device->coopmat2 && n_tokens <= 32;
+}
+
 static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
@@ -8211,7 +8220,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const bool y_f32_kernel = src1->type == GGML_TYPE_F32 && !y_non_contig;
 
-    bool quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0;
+    bool quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 &&
+                      !(src0->type == GGML_TYPE_Q8_0 && ggml_vk_moe_rdna3_small_batch(ctx->device, nei1));
 
     // Check for mmq first
     const std::vector<vk_matmul_pipeline_pair>* mmp_map = quantize_y ? ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, GGML_TYPE_Q8_1, (ggml_prec)dst->op_params[0], true) : nullptr;
@@ -8245,6 +8255,10 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+    if (quantize_y && ggml_vk_moe_rdna3_small_batch(ctx->device, nei1)) {
+        // the tile the selector picks from 33 tokens on (see ggml_vk_moe_rdna3_small_batch)
+        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, 33, false, true);
+    }
 
     if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
