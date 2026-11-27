@@ -5178,6 +5178,8 @@ struct test_conv_chain_fuse : public test_case {
     const int64_t n_head; // 0: no dynamic taps
     const int64_t K;      // rollback slots (windows stored)
     const bool    res;    // unfolded: ADD(cur, .) and SCALE
+    const bool    lres;   // the layer's residual ADD(input, conv) after the chain (attention and FFN output convs)
+    const bool    inplace;// the history is the state cell the window is stored into (the state read in place, K = 1)
 
     std::vector<ggml_tensor *> nodes;
 
@@ -5191,11 +5193,14 @@ struct test_conv_chain_fuse : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return nodes; }
 
     std::string vars() override {
-        return VARS_TO_STR7(C, T, ns, nc, n_head, K, res);
+        return VARS_TO_STR9(C, T, ns, nc, n_head, K, res, lres, inplace);
     }
 
-    test_conv_chain_fuse(int64_t C = 256, int64_t T = 1, int64_t ns = 1, int64_t nc = 4, int64_t n_head = 0, int64_t K = 1, bool res = false)
-        : C(C), T(T), ns(ns), nc(nc), n_head(n_head), K(K), res(res) {}
+    test_conv_chain_fuse(int64_t C = 256, int64_t T = 1, int64_t ns = 1, int64_t nc = 4, int64_t n_head = 0, int64_t K = 1, bool res = false,
+            bool lres = false, bool inplace = false)
+        : C(C), T(T), ns(ns), nc(nc), n_head(n_head), K(K), res(res), lres(lres), inplace(inplace) {
+        GGML_ASSERT(!inplace || K == 1);
+    }
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
@@ -5225,14 +5230,17 @@ struct test_conv_chain_fuse : public test_case {
             ggml_build_forward_expand(gf, dyn);
         }
 
-        ggml_tensor * past = ggml_view_3d(ctx, hist, n_cols, C, ns, hist->nb[1], hist->nb[2], 32*hist->nb[1]);
-        ggml_tensor * x = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, ns)), 0);
-
         // the state: rows of n_cols*n_ch floats, mem cells per slot, this ubatch at cell 1, this conv at channel 32
         const int64_t mem  = ns + 2;
         const size_t  offs = 32*n_cols*sizeof(float);
         ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_cols*n_ch, mem*K);
         ggml_set_name(s, "state");
+
+        // in place: the history of the cell the window is stored into
+        ggml_tensor * past = inplace ?
+            ggml_view_3d(ctx, s, n_cols, C, ns, n_cols*ggml_element_size(s), s->nb[1], s->nb[1] + offs) :
+            ggml_view_3d(ctx, hist, n_cols, C, ns, hist->nb[1], hist->nb[2], 32*hist->nb[1]);
+        ggml_tensor * x = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, ns)), 0);
         for (int64_t t = 1; t <= K; ++t) {
             const int64_t s_idx  = std::max<int64_t>(0, T - K + t);
             const int64_t s_slot = K - t;
@@ -5258,6 +5266,11 @@ struct test_conv_chain_fuse : public test_case {
         }
         if (res) {
             out = ggml_scale(ctx, out, 1.0f/sqrtf((dyn ? 2 : 1)*nc + 1));
+        }
+        if (lres) {
+            ggml_tensor * inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T*ns);
+            ggml_set_name(inp, "inp");
+            out = ggml_add(ctx, inp, out);
         }
         ggml_set_name(out, "out");
         nodes.push_back(out);
@@ -11758,6 +11771,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_conv_chain_fuse(2304, 1, 1, 4, n_head, K, true));
             test_cases.emplace_back(new test_conv_chain_fuse(2304, 3, 2, 5, n_head, K, true));
         }
+    }
+    // [RDNA-FAST] upstream #33060's ports: the layer's residual ADD after the chain, the history read in place (the window
+    // stored into the cell it was read from), prefill-sized batches in runs (33 tokens: a partial last run, 768: prod's
+    // ubatch), Inkling's widths (2304 the FFN output conv, 512 the K/V convs with 8 heads of taps)
+    for (int64_t n_head : { 0, 8 }) {
+        for (bool lres : { false, true }) {
+            for (bool inplace : { false, true }) {
+                for (int64_t T : { 1, 5, 32, 33, 100 }) {
+                    test_cases.emplace_back(new test_conv_chain_fuse(1024, T, 1, 4, n_head, 1, false, lres, inplace));
+                }
+                test_cases.emplace_back(new test_conv_chain_fuse(1024, 40, 2, 4, n_head, 1, false, lres, inplace));
+                test_cases.emplace_back(new test_conv_chain_fuse( 384, 50, 3, 3, n_head, 1, false, lres, inplace));
+                test_cases.emplace_back(new test_conv_chain_fuse( 256, 65, 1, 5, n_head, 1, false, lres, inplace));
+            }
+            test_cases.emplace_back(new test_conv_chain_fuse(1024, 70, 2, 4, n_head, 5, false, lres));
+        }
+        test_cases.emplace_back(new test_conv_chain_fuse(n_head ? 512 : 2304, 768, 1, 4, n_head, 1, false, n_head == 0, true));
     }
 
     // the fused op chains of the Inkling 2 graph (upstream #33060, vanilla's graph form)
