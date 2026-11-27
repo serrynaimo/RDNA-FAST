@@ -36,6 +36,9 @@ static bool test_device_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_ty
     return buft == ggml_backend_cpu_buffer_type();
 }
 
+// the scheduler reads the device caps (fast_async_host_input) when it is created
+static void test_device_get_props(ggml_backend_dev_t, ggml_backend_dev_props *) {}
+
 int main() {
     test_backend_context context;
 
@@ -44,6 +47,7 @@ int main() {
     device.iface.get_type      = test_device_type;
     device.iface.supports_op   = test_device_supports_op;
     device.iface.supports_buft = test_device_supports_buft;
+    device.iface.get_props     = test_device_get_props;
 
     ggml_backend backend        = {};
     backend.iface.get_name      = test_backend_name;
