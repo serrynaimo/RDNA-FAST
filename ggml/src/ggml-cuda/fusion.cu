@@ -116,12 +116,6 @@
 #include <string>
 #include <vector>
 
-// same as in ggml-cuda.cu (the fusion switches below read it)
-static bool ggml_cuda_env_flag(const char * name) {
-    const char * env = getenv(name);
-    return env != nullptr && std::atoi(env) != 0;
-}
-
 static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,
@@ -2238,17 +2232,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // [TAG_INKLING_FUSIONS] from unslothai/llama.cpp #402 and #412 (MIT): Inkling 2's SiTU gate, the tanh-mul-sub/add
     // of its loop controllers and its normalized router weights, each one kernel rounding like the separate ones
     if (node->op == GGML_OP_SCALE) {
-        static const bool situ_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_SITU_FUSION");
-        const int n_fused = situ_disabled ? 0 : ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
+        const int n_fused = ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
         if (n_fused > 0) {
             return n_fused;
         }
     }
     if (node->op == GGML_OP_UNARY) {
-        static const bool tanh_mul_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_TANH_MUL_ADDSUB_FUSION");
         ggml_cuda_tanh_mul_addsub_match match;
         // the elementwise kernel may run in place: the matcher checks the overlaps
-        const int n = tanh_mul_disabled ? 0 : ggml_cuda_match_tanh_mul_addsub(cgraph, i, match);
+        const int n = ggml_cuda_match_tanh_mul_addsub(cgraph, i, match);
         if (n > 0) {
             ggml_cuda_op_tanh_mul_addsub(*cuda_ctx, match);
             return n - 1;
@@ -2256,8 +2248,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
     // (unslothai/llama.cpp #414, MIT) the depth mix after an RMS_NORM: CONCAT, CONCAT, [REPEAT,] MUL_MAT, SOFT_MAX, [MUL_MAT]
     if (node->op == GGML_OP_CONCAT) {
-        static const bool depth_mix_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_DEPTH_MIX_FUSION");
-        const int n_fused = depth_mix_disabled ? 0 : ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i,
+        const int n_fused = ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i,
             [](const ggml_cgraph * g, int idx, int cnt, const int * outs, int n_outs) {
                 return ggml_cuda_check_fusion_memory_ranges(g, idx, cnt, outs, n_outs);
             });
@@ -2266,9 +2257,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
     if (node->op == GGML_OP_SUM_ROWS) {
-        static const bool row_norm_div_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_ROW_NORM_DIV_FUSION");
         ggml_cuda_row_norm_div_match match;
-        const int n = row_norm_div_disabled ? 0 : ggml_cuda_match_row_norm_div(cgraph, i, match);
+        const int n = ggml_cuda_match_row_norm_div(cgraph, i, match);
         if (n > 0) {
             ggml_cuda_op_row_norm_div(*cuda_ctx, match);
             return n - 1;
@@ -2276,8 +2266,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
     // [TAG_INKLING_CONV_CHAIN] Inkling's short convolution with its state store and dynamic taps
     if (node->op == GGML_OP_CONCAT) {
-        static const bool conv_chain_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_CONV_CHAIN_FUSION");
-        const int n_fused = conv_chain_disabled ? 0 : ggml_cuda_try_fuse_conv_chain(*cuda_ctx, cgraph, i);
+        const int n_fused = ggml_cuda_try_fuse_conv_chain(*cuda_ctx, cgraph, i);
         if (n_fused > 0) {
             return n_fused;
         }
