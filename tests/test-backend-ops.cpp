@@ -15430,8 +15430,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 14336, n, 4096, {1, 1}, {1, 1}));
     }
 
-    // few-row MMQ (WMMA on RDNA3 / RDNA4) against MMVQ / MMQ, run with and without GGML_CUDA_NO_MMQ_FEW=1: square,
-    // FFN-up-sized and lm-head-sized weights at 1..16, 24 and 32 columns (TEMPORARY, with the switch)
+    // few-row MMQ (WMMA on RDNA3 / RDNA4) vs MMVQ / MMQ, the shapes of the 11-30 RDNA3.0 tuning (TAG_MMQ_FEW_RDNA3_0):
+    // square, FFN-up-sized and lm-head-sized weights at 1..16, 24 and 32 columns
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         for (int64_t m : {4096, 12288, 151936}) {
             for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32}) {

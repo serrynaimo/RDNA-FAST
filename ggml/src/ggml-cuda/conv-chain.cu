@@ -277,11 +277,9 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         past->nb[0] != sizeof(float)) {
         CONV_CHAIN_DECLINE("layout of cur or the history");
     }
-    // [RDNA-FAST] longer batches split the tokens into runs (conv_chain_runs_f32), GGML_CUDA_DISABLE_CONV_CHAIN_LONG_FUSION
-    // keeps them unfused
-    static const bool long_disabled = getenv("GGML_CUDA_DISABLE_CONV_CHAIN_LONG_FUSION") != nullptr;
+    // [RDNA-FAST] longer batches split the tokens into runs (conv_chain_runs_f32)
     const bool runs = T > CONV_CHAIN_MAX_TOKENS;
-    if (T < 1 || (runs && (long_disabled || T > INT_MAX/2)) || nc < 2 || nc > 5 || C > INT_MAX || ns > 65535 ||
+    if (T < 1 || (runs && T > INT_MAX/2) || nc < 2 || nc > 5 || C > INT_MAX || ns > 65535 ||
         (runs && ns*((T + CONV_CHAIN_RUN - 1)/CONV_CHAIN_RUN) > INT_MAX)) {
         CONV_CHAIN_DECLINE("sizes");
     }
@@ -436,10 +434,9 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
     }
 
     // [RDNA-FAST] the residual ADD right after the conv (Inkling's attention and FFN output convs: layer input + conv, upstream
-    // #33060 fuses it the same way), GGML_CUDA_DISABLE_CONV_RESIDUAL_FUSION keeps it a separate ADD
-    static const bool res_disabled = getenv("GGML_CUDA_DISABLE_CONV_RESIDUAL_FUSION") != nullptr;
+    // #33060 fuses it the same way)
     ggml_tensor * dst_node = out;
-    if (!res_disabled) {
+    {
         j = end + 1;
         ggml_tensor * add = next_op();
         if (add && add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_nelements(add) == C*T*ns) {

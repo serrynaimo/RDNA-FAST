@@ -883,12 +883,9 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
         }
 
         // the sum is clamped from below, or a SCALE with scale 1 adds a bias (DeepSeek-V4.1, Inkling 2)
-        // ROCmFPX temporary A/B switch, remove after the measurement: GGML_CUDA_TOPK_NO_NORM_BIAS=1 = only CLAMP (the
-        // biased norm is then left to the row_norm_div fusion, as before)
-        static const bool no_norm_bias = ggml_cuda_env_flag("GGML_CUDA_TOPK_NO_NORM_BIAS");
         const ggml_tensor * denom = node_idx < n_nodes ? nodes[node_idx] : nullptr;
         const bool is_clamp = denom && denom->op == GGML_OP_CLAMP;
-        const bool is_bias  = !no_norm_bias && denom && denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
+        const bool is_bias  = denom && denom->op == GGML_OP_SCALE && ggml_get_op_params_f32(denom, 0) == 1.0f;
         if ((!is_clamp && !is_bias) || denom->src[0] != nodes[node_idx - 1]) {
             args.norm = false;
             return true;
@@ -2226,15 +2223,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // [TAG_INKLING_FUSIONS] upstream #33060: Inkling 2's loop controller (decode, up to 8 tokens: the down, gain and
     // forget products, the tanhs and the mix in two kernels) and its L2 clips (weight, norm, tau in one kernel)
     if (node->op == GGML_OP_CONCAT) {
-        static const bool loop_ctrl_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_LOOP_CTRL_FUSION");
-        const int n_fused = loop_ctrl_disabled ? 0 : ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i);
+        const int n_fused = ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i);
         if (n_fused > 0) {
             return n_fused;
         }
     }
     if (node->op == GGML_OP_MUL || node->op == GGML_OP_L2_NORM) {
-        static const bool l2_clip_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_L2_CLIP_FUSION");
-        const int n_fused = l2_clip_disabled ? 0 : ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
+        const int n_fused = ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
         if (n_fused > 0) {
             return n_fused;
         }

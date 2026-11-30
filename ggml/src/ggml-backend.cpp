@@ -2534,11 +2534,6 @@ ggml_backend_sched_t ggml_backend_sched_new(
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
-        // ROCmFPX temporary A/B switch, remove after the measurement: GGML_SCHED_NO_ASYNC_INPUT=1 = one blocking copy per input
-        static const bool no_async_input = [] { const char * v = getenv("GGML_SCHED_NO_ASYNC_INPUT"); return v != nullptr && atoi(v) != 0; }();
-        if (no_async_input) {
-            sched->fast_async_host_input[b] = false;
-        }
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {

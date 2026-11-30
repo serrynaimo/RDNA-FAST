@@ -1563,23 +1563,13 @@ uint32_t llama_memory_recurrent_context::get_size() const {
     return mem->size;
 }
 
-// [TAG_RS_IN_PLACE] LLAMA_RS_NO_IN_PLACE=1: the readers always read the gathered copy, as before.
-// Temporary A/B switch, remove after the measurement.
-static bool llama_rs_no_in_place() {
-    static const bool v = [] {
-        const char * e = getenv("LLAMA_RS_NO_IN_PLACE");
-        return e != nullptr && atoi(e) != 0;
-    }();
-    return v;
-}
-
 bool llama_memory_recurrent_context::get_rs_snapshots() const {
     // rollback by replay keeps one current state per cell (the replay base is another plane), like no rollback
     return mem->n_rs_seq != 0 && !mem->rs_replay;
 }
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
-    if (llama_rs_no_in_place() || is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
+    if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
         return false;
     }
 
