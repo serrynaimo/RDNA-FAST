@@ -1182,12 +1182,18 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
             default:               return make_int2(0,  0);
         }
     }
-    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) { // tuned on the Radeon RX 7900 XTX (gfx1100)
+    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
+        // [TAG_MMQ_FEW_RDNA3_0] upstream tuned on the RX 7900 XTX against its MMVQ (2/2/5/5); ours has 2 rows per block for
+        // K-quants at 2-8 columns (TAG_MMVQ_RDNA3_0_KQ_RPB2) and fuses gate/up and the verify ADD there. RX 7900 XT, 2026-11-30,
+        // time MMVQ-or-MMQ / few-row, k 4096, m 4096 / 12288 / 151936: Q4_K + Q5_K 0.85-0.93 at 2 columns, 1.03-1.18 at 3,
+        // 1.25-2.33 at 4-8, 1.0-1.35 at 9-16 (Q5_K lm-head width 0.91-0.94); Q6_K 1.17-2.0 at 5-16; IQ4_NL 0.70-0.95 at 5-8,
+        // 1.07-1.30 at 9-16 (lm-head width 0.93). Qwen3.8-27B Q4_K_M batched decode, few-row from 2: 2 seqs -8%, 3 -4%,
+        // 4 +3%, 5 +10%, 8 +24%, 16 +5% (3 loses end to end: the fusions) -> few-row from 4 / 4 / 5 / 9 columns.
         switch (type) {
-            case GGML_TYPE_Q4_K:   return make_int2(2, 16);
-            case GGML_TYPE_Q5_K:   return make_int2(2, 16);
+            case GGML_TYPE_Q4_K:   return make_int2(4, 16);
+            case GGML_TYPE_Q5_K:   return make_int2(4, 16);
             case GGML_TYPE_Q6_K:   return make_int2(5, 16);
-            case GGML_TYPE_IQ4_NL: return make_int2(5, 16);
+            case GGML_TYPE_IQ4_NL: return make_int2(9, 16);
             default:               return make_int2(0,  0);
         }
     }
