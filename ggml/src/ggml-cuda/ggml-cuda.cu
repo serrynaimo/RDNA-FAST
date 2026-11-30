@@ -4981,8 +4981,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0
-            return op->src[0]->ne[1] % 128 == 0;
+            // assumes d_inner % threads == 0; ssm-conv.cu has kernels for these widths only (others abort there):
+            // upstream's SHORT_CONV test cases with width 8 reach the plain op here (its short-conv fusion is not ours)
+            const int64_t nc = op->src[1]->ne[0];
+            const bool nc_ok = nc == 2 || nc == 3 || nc == 4 || nc == 5 || nc == 7 || nc == 9 || nc == 15;
+            return op->src[0]->ne[1] % 128 == 0 && nc_ok;
         }
         case GGML_OP_CONT:
             return true;
