@@ -12,6 +12,9 @@
 #define CONV_CHAIN_BLOCK_SIZE 128
 #define CONV_CHAIN_MAX_TOKENS 32
 #define CONV_CHAIN_MAX_WIN    8
+// [RDNA-FAST] longer batches (prompts): each thread walks a run of tokens of its channel (upstream #33060's short conv
+// splits the tokens the same way); a run is at least n_conv - 1 long, so only the first run reads the history
+#define CONV_CHAIN_RUN        8
 
 struct conv_chain_params {
     const float * cur;      // [C, T*ns] contiguous
@@ -23,7 +26,8 @@ struct conv_chain_params {
     const float * dyn;      // [n_conv, n_head, T*ns] contiguous, or null
     int           ch_per_head;
     int           n_head;
-    float       * dst;      // [C, T*ns] contiguous, may be cur
+    const float * lres;     // [C, T*ns] contiguous: the residual ADD after the conv (layer input + conv), or null
+    float       * dst;      // [C, T*ns] contiguous, may be cur (one run per sequence) or lres
     float         scale;    // residual form: dst = scale*(cur + y) + bias
     float         bias;
     int           n_win;
@@ -33,6 +37,34 @@ struct conv_chain_params {
     int           C;
     int           T;
 };
+
+// the output of one token: SSM_CONV, the dynamic taps, the residual form and the residual ADD in the separate kernels' order
+template <int n_conv, bool has_dyn, bool has_res>
+static __device__ __forceinline__ float conv_chain_token(const conv_chain_params & p, const float * xr, const float * w,
+        const int64_t tok, const int h, const int c) {
+    // SSM_CONV: products contracted in tap order, then the zero bias
+    float sumf = 0.0f;
+#pragma unroll
+    for (int j = 0; j < n_conv; ++j) {
+        sumf = __fmaf_rn(xr[j], w[j], sumf);
+    }
+    sumf = __fadd_rn(sumf, 0.0f);
+
+    if (has_dyn) {
+        // MUL, ADD per lag: the window of lag starts n_conv - 1 - lag columns into x
+        const float * tap = p.dyn + (tok*p.n_head + h)*n_conv;
+#pragma unroll
+        for (int lag = 0; lag < n_conv; ++lag) {
+            sumf = __fadd_rn(sumf, __fmul_rn(xr[n_conv - 1 - lag], tap[lag]));
+        }
+    }
+
+    float o = has_res ? __fmaf_rn(p.scale, __fadd_rn(xr[n_conv - 1], sumf), p.bias) : sumf;
+    if (p.lres) {
+        o = __fadd_rn(p.lres[tok*p.C + c], o);
+    }
+    return o;
+}
 
 template <int n_conv, bool has_dyn, bool has_res>
 static __global__ void conv_chain_f32(const conv_chain_params p) {
@@ -79,24 +111,7 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
 
         store_windows(t);
 
-        // SSM_CONV: products contracted in tap order, then the zero bias
-        float sumf = 0.0f;
-#pragma unroll
-        for (int j = 0; j < n_conv; ++j) {
-            sumf = __fmaf_rn(xr[j], w[j], sumf);
-        }
-        sumf = __fadd_rn(sumf, 0.0f);
-
-        if (has_dyn) {
-            // MUL, ADD per lag: the window of lag starts n_conv - 1 - lag columns into x
-            const float * tap = p.dyn + ((tok0 + t)*p.n_head + h)*n_conv;
-#pragma unroll
-            for (int lag = 0; lag < n_conv; ++lag) {
-                sumf = __fadd_rn(sumf, __fmul_rn(xr[n_conv - 1 - lag], tap[lag]));
-            }
-        }
-
-        p.dst[(tok0 + t)*p.C + c] = has_res ? __fmaf_rn(p.scale, __fadd_rn(xr[n_conv - 1], sumf), p.bias) : sumf;
+        p.dst[(tok0 + t)*p.C + c] = conv_chain_token<n_conv, has_dyn, has_res>(p, xr, w, tok0 + t, h, c);
 
 #pragma unroll
         for (int j = 0; j < n_conv - 1; ++j) {
@@ -106,23 +121,99 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
     store_windows(p.T);
 }
 
+// [RDNA-FAST] the same chain for long batches: block x = (sequence, run of CONV_CHAIN_RUN tokens). A thread loads the
+// n_conv - 1 columns before its run (the history for the first run only, cur after it), so only the first run reads the
+// history; that thread also stores every window, from the history it read and from cur, after its reads, so a window may
+// be the history itself (the state read in place). The output must not overlap cur: other runs read it
+template <int n_conv, bool has_dyn, bool has_res>
+static __global__ void conv_chain_runs_f32(const conv_chain_params p, const int n_runs) {
+    static_assert(n_conv - 1 <= CONV_CHAIN_RUN, "a run must cover the history");
+    ggml_cuda_pdl_lc();
+    const int c = blockIdx.y*CONV_CHAIN_BLOCK_SIZE + threadIdx.x;
+    const int s = blockIdx.x / n_runs;
+    const int r = blockIdx.x % n_runs;
+
+    ggml_cuda_pdl_sync();
+    if (c >= p.C) {
+        return;
+    }
+
+    float w[n_conv];
+#pragma unroll
+    for (int j = 0; j < n_conv; ++j) {
+        w[j] = p.w[c*p.w_s1 + j];
+    }
+
+    const int64_t tok0 = int64_t(s)*p.T;
+    const int     h    = has_dyn ? c / p.ch_per_head : 0;
+    const int     t0   = r*CONV_CHAIN_RUN;
+    const int     t1   = min(t0 + CONV_CHAIN_RUN, p.T);
+
+    // column q of x: the history for q < n_conv - 1, token q - (n_conv - 1) of cur after it
+    auto col = [&](const int q, const float * past_r) -> float {
+        return q < n_conv - 1 ? past_r[q] : p.cur[(tok0 + q - (n_conv - 1))*p.C + c];
+    };
+
+    float pr[n_conv - 1];
+    if (r == 0) {
+#pragma unroll
+        for (int j = 0; j < n_conv - 1; ++j) {
+            pr[j] = p.past[j + c*p.past_s1 + s*p.past_s2];
+        }
+    }
+
+    // xr[j] = column t + j of x
+    float xr[n_conv];
+#pragma unroll
+    for (int j = 0; j < n_conv - 1; ++j) {
+        xr[j] = r == 0 ? pr[j] : p.cur[(tok0 + t0 + j - (n_conv - 1))*p.C + c];
+    }
+
+    for (int t = t0; t < t1; ++t) {
+        xr[n_conv - 1] = p.cur[(tok0 + t)*p.C + c];
+
+        p.dst[(tok0 + t)*p.C + c] = conv_chain_token<n_conv, has_dyn, has_res>(p, xr, w, tok0 + t, h, c);
+
+#pragma unroll
+        for (int j = 0; j < n_conv - 1; ++j) {
+            xr[j] = xr[j + 1];
+        }
+    }
+
+    if (r == 0) {
+        for (int k = 0; k < p.n_win; ++k) {
+            float * d = p.win_dst[k] + s*p.win_s2[k] + c*(n_conv - 1);
+#pragma unroll
+            for (int j = 0; j < n_conv - 1; ++j) {
+                d[j] = col(p.win_start[k] + j, pr);
+            }
+        }
+    }
+}
+
 template <int n_conv>
 static void conv_chain_launch(const conv_chain_params & p, const int ns, const bool has_dyn, const bool has_res, cudaStream_t stream) {
-    const dim3 blocks(ns, (p.C + CONV_CHAIN_BLOCK_SIZE - 1)/CONV_CHAIN_BLOCK_SIZE, 1);
+    const bool runs   = p.T > CONV_CHAIN_MAX_TOKENS;
+    const int  n_runs = (p.T + CONV_CHAIN_RUN - 1)/CONV_CHAIN_RUN;
+    const dim3 blocks(runs ? ns*n_runs : ns, (p.C + CONV_CHAIN_BLOCK_SIZE - 1)/CONV_CHAIN_BLOCK_SIZE, 1);
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(blocks, dim3(CONV_CHAIN_BLOCK_SIZE, 1, 1), 0, stream);
+#define CONV_CHAIN_KERNEL(HD, HR) \
+    if (runs) { ggml_cuda_kernel_launch(conv_chain_runs_f32<n_conv, HD, HR>, lp, p, n_runs); } \
+    else      { ggml_cuda_kernel_launch(conv_chain_f32<n_conv, HD, HR>, lp, p); }
     if (has_dyn) {
         if (has_res) {
-            ggml_cuda_kernel_launch(conv_chain_f32<n_conv, true,  true>,  lp, p);
+            CONV_CHAIN_KERNEL(true,  true)
         } else {
-            ggml_cuda_kernel_launch(conv_chain_f32<n_conv, true,  false>, lp, p);
+            CONV_CHAIN_KERNEL(true,  false)
         }
     } else {
         if (has_res) {
-            ggml_cuda_kernel_launch(conv_chain_f32<n_conv, false, true>,  lp, p);
+            CONV_CHAIN_KERNEL(false, true)
         } else {
-            ggml_cuda_kernel_launch(conv_chain_f32<n_conv, false, false>, lp, p);
+            CONV_CHAIN_KERNEL(false, false)
         }
     }
+#undef CONV_CHAIN_KERNEL
 }
 
 static bool conv_chain_is_view(const ggml_tensor * t) {
@@ -186,7 +277,10 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         past->nb[0] != sizeof(float)) {
         CONV_CHAIN_DECLINE("layout of cur or the history");
     }
-    if (T < 1 || T > CONV_CHAIN_MAX_TOKENS || nc < 2 || nc > 5 || C > INT_MAX || ns > 65535) {
+    // [RDNA-FAST] longer batches split the tokens into runs (conv_chain_runs_f32)
+    const bool runs = T > CONV_CHAIN_MAX_TOKENS;
+    if (T < 1 || (runs && T > INT_MAX/2) || nc < 2 || nc > 5 || C > INT_MAX || ns > 65535 ||
+        (runs && ns*((T + CONV_CHAIN_RUN - 1)/CONV_CHAIN_RUN) > INT_MAX)) {
         CONV_CHAIN_DECLINE("sizes");
     }
 
@@ -339,6 +433,31 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
     }
 
+    // [RDNA-FAST] the residual ADD right after the conv (Inkling's attention and FFN output convs: layer input + conv, upstream
+    // #33060 fuses it the same way)
+    ggml_tensor * dst_node = out;
+    {
+        j = end + 1;
+        ggml_tensor * add = next_op();
+        if (add && add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) && ggml_nelements(add) == C*T*ns) {
+            const ggml_tensor * s0 = conv_chain_unreshape(add->src[0]);
+            const ggml_tensor * s1 = conv_chain_unreshape(add->src[1]);
+            const ggml_tensor * r  = s0 == out ? add->src[1] : s1 == out ? add->src[0] : nullptr;
+            // the residual must exist before the chain runs: not made by a node of the chain
+            bool r_before = r != nullptr;
+            for (int k = i; r_before && k <= end; ++k) {
+                const ggml_tensor * nk = cgraph->nodes[k];
+                r_before = conv_chain_unreshape(r) != nk && r->view_src != nk;
+            }
+            if (r_before && r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && ggml_nelements(r) == C*T*ns) {
+                p.lres   = (const float *) r->data;
+                dst_node = add;
+                end      = j;
+            }
+        }
+    }
+    p.dst = (float *) dst_node->data;
+
     // every node of the chain but the output is used inside it only
     for (int k = i; k < end; ++k) {
         const ggml_tensor * node = cgraph->nodes[k];
@@ -356,8 +475,8 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
     }
 
-    // memory: the output may be cur itself, a window the history it was read from; nothing else may overlap
-    p.dst = (float *) out->data;
+    // memory: the output may be cur itself (one thread walks the whole sequence) or the residual, a window the history it
+    // was read from; nothing else may overlap
     auto span = [](const void * ptr, int64_t n_floats) {
         conv_chain_range r;
         r.a = (uintptr_t) ptr;
@@ -369,15 +488,19 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
     const conv_chain_range r_w    = span(p.w, (C - 1)*p.w_s1 + nc);
     const conv_chain_range r_dyn  = p.dyn ? span(p.dyn, nc*p.n_head*T*ns) : conv_chain_range();
     const conv_chain_range r_dst  = span(p.dst, C*T*ns);
-    if ((conv_chain_overlap(r_dst, r_cur) && p.dst != p.cur) || conv_chain_overlap(r_dst, r_past) || conv_chain_overlap(r_dst, r_w) ||
-        (p.dyn && conv_chain_overlap(r_dst, r_dyn))) {
+    const conv_chain_range r_lres = p.lres ? span(p.lres, C*T*ns) : conv_chain_range();
+    // with runs, other threads read cur where a run writes: no overlap at all
+    if ((conv_chain_overlap(r_dst, r_cur) && (runs || p.dst != p.cur)) || conv_chain_overlap(r_dst, r_past) ||
+        conv_chain_overlap(r_dst, r_w) || (p.dyn && conv_chain_overlap(r_dst, r_dyn)) ||
+        (p.lres && conv_chain_overlap(r_dst, r_lres) && p.dst != p.lres)) {
         CONV_CHAIN_DECLINE("output overlaps an input");
     }
     for (int k = 0; k < p.n_win; ++k) {
         const conv_chain_range r = span(p.win_dst[k], (ns - 1)*p.win_s2[k] + C*nc1);
         const bool same_as_past = p.win_dst[k] == p.past && p.past_s1 == nc1 && p.past_s2 == p.win_s2[k];
         if (conv_chain_overlap(r, r_cur) || conv_chain_overlap(r, r_w) || (p.dyn && conv_chain_overlap(r, r_dyn)) ||
-            conv_chain_overlap(r, r_dst) || (conv_chain_overlap(r, r_past) && !same_as_past)) {
+            conv_chain_overlap(r, r_dst) || (p.lres && conv_chain_overlap(r, r_lres)) ||
+            (conv_chain_overlap(r, r_past) && !same_as_past)) {
             CONV_CHAIN_DECLINE("a stored window overlaps an input or the output");
         }
         for (int l = 0; l < k; ++l) {
@@ -396,8 +519,10 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         default: GGML_ABORT("fatal error");
     }
     if (conv_chain_debug()) {
-        GGML_LOG_WARN("%s: node %d (%s): fused %d nodes, C %d, T %d, ns %d, n_conv %d, windows %d, dynamic %d, residual %d\n",
-            __func__, i, x->name, end - i + 1, (int) C, (int) T, (int) ns, nc, p.n_win, (int) has_dyn, (int) has_res);
+        GGML_LOG_WARN("%s: node %d (%s): fused %d nodes, C %d, T %d, ns %d, n_conv %d, windows %d, dynamic %d, residual %d, "
+            "residual add %d, runs %d\n",
+            __func__, i, x->name, end - i + 1, (int) C, (int) T, (int) ns, nc, p.n_win, (int) has_dyn, (int) has_res,
+            (int) (p.lres != nullptr), (int) runs);
     }
     return end - i;
 }

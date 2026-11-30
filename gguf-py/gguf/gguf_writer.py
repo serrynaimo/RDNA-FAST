@@ -1045,6 +1045,9 @@ class GGUFWriter:
     def add_layer_norm_rms_eps(self, value: float) -> None:
         self.add_float32(Keys.Attention.LAYERNORM_RMS_EPS.format(arch=self.arch), value)
 
+    def add_latent_norm_rms_eps(self, value: float) -> None:
+        self.add_float32(Keys.Attention.LATENT_NORM_RMS_EPS.format(arch=self.arch), value)
+
     def add_group_norm_eps(self, value: float) -> None:
         self.add_float32(Keys.Attention.GROUPNORM_EPS.format(arch=self.arch), value)
 
@@ -1101,6 +1104,9 @@ class GGUFWriter:
 
     def add_dspine_eps(self, value: float) -> None:
         self.add_float32(Keys.LLM.DSPINE_EPS.format(arch=self.arch), value)
+
+    def add_selector_softcap_after_correction(self, value: bool) -> None:
+        self.add_bool(Keys.LLM.SELECTOR_SOFTCAP_AFTER_CORRECTION.format(arch=self.arch), value)
 
     def add_sample_from_anchor(self, value: bool) -> None:
         self.add_bool(Keys.LLM.SAMPLE_FROM_ANCHOR.format(arch=self.arch), value)

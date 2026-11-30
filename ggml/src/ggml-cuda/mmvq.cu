@@ -160,10 +160,6 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
             return false;
     }
 }
-
-static __device__ __forceinline__ void mmvq_prefetch_l2(const void * p) {
-    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
-}
 #endif
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
@@ -260,7 +256,7 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
     }
 }
 
-template <ggml_type type, int width>
+template <ggml_type type, int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float mmvq_warp_reduce_sum(float x) {
 #if defined(RDNA3_5)
     if constexpr (type == GGML_TYPE_Q8_0 && width == 32) {
@@ -272,7 +268,7 @@ static __device__ __forceinline__ float mmvq_warp_reduce_sum(float x) {
         return x;
     }
 #endif
-    return warp_reduce_sum<width>(x);
+    return warp_reduce_sum<width, only_lane0_is_used>(x);
 }
 
 enum mmvq_parameter_table_id {
@@ -1141,10 +1137,10 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
                     const size_t off = (size_t)(kbx_offset + i*stride_row_x + kbx_pf) * ggml_cuda_type_traits<type>::bs;
-                    mmvq_prefetch_l2((const char *) vx + off);
+                    ggml_cuda_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
-                            mmvq_prefetch_l2((const char *) vgate + off);
+                            ggml_cuda_prefetch_l2((const char *) vgate + off);
                         }
                     }
                 }
@@ -1221,10 +1217,10 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
             }
-            tmp[j][i] = mmvq_warp_reduce_sum<type, warp_size>(tmp[j][i]);
+            tmp[j][i] = i == 0 ? mmvq_warp_reduce_sum<type, warp_size, true>(tmp[j][i]) : mmvq_warp_reduce_sum<type, warp_size>(tmp[j][i]);
             if constexpr (has_gate) {
                 if (use_gate) {
-                    tmp_gate[j][i] = mmvq_warp_reduce_sum<type, warp_size>(tmp_gate[j][i]);
+                    tmp_gate[j][i] = i == 0 ? mmvq_warp_reduce_sum<type, warp_size, true>(tmp_gate[j][i]) : mmvq_warp_reduce_sum<type, warp_size>(tmp_gate[j][i]);
                 }
             }
 
@@ -1393,10 +1389,10 @@ static __global__ void mul_mat_vec_q_moe(
     // Warp-level reduction only - no shared memory needed
 #pragma unroll
     for (int i = 0; i < c_rows_per_block; ++i) {
-        tmp[i] = mmvq_warp_reduce_sum<type, warp_size>(tmp[i]);
+        tmp[i] = i == 0 ? mmvq_warp_reduce_sum<type, warp_size, true>(tmp[i]) : mmvq_warp_reduce_sum<type, warp_size>(tmp[i]);
         if constexpr (has_fusion) {
             if (use_gate) {
-                tmp_gate[i] = mmvq_warp_reduce_sum<type, warp_size>(tmp_gate[i]);
+                tmp_gate[i] = i == 0 ? mmvq_warp_reduce_sum<type, warp_size, true>(tmp_gate[i]) : mmvq_warp_reduce_sum<type, warp_size>(tmp_gate[i]);
             }
         }
     }

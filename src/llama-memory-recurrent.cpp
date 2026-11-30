@@ -1563,6 +1563,42 @@ uint32_t llama_memory_recurrent_context::get_size() const {
     return mem->size;
 }
 
+bool llama_memory_recurrent_context::get_rs_snapshots() const {
+    // rollback by replay keeps one current state per cell (the replay base is another plane), like no rollback
+    return mem->n_rs_seq != 0 && !mem->rs_replay;
+}
+
+bool llama_memory_recurrent_context::get_rs_in_place() const {
+    if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
+        return false;
+    }
+
+    // read at graph build / reuse time, before set_input_rs consumes the rollback indices and the replay debts
+    for (uint32_t i = 0; i < mem->n; ++i) {
+        const uint32_t cell_idx = mem->head + i;
+        const auto &   cell     = mem->cells[cell_idx];
+
+        if (cell.src0 != (int32_t) cell_idx) {
+            return false;
+        }
+
+        // a pending rollback reads another snapshot group (r states) or the replay base (s states)
+        if (mem->n_rs_seq > 0 && !cell.seq_id.empty()) {
+            const llama_seq_id seq = *cell.seq_id.begin();
+            if (seq >= 0 && (size_t) seq < mem->rs_idx.size() && mem->rs_idx[seq] != 0) {
+                return false;
+            }
+        }
+
+        // [TAG_RS_REPLAY] a restored state that still owes its replay reads the replay base
+        if (mem->rs_replay && mem->row_rep[cell_idx] > 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 ggml_tensor * llama_memory_recurrent_context::get_r_l(int32_t il) const {
     return mem->r_l[il];
 }

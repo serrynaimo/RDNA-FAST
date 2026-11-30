@@ -23,7 +23,7 @@ struct gdn_conv_snapshots {
 };
 
 template <bool apply_silu, int TT>
-static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * __restrict__ state_ptr, const float * __restrict__ x_ptr,
+static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float * state_ptr, const float * __restrict__ x_ptr,
         const float * __restrict__ w, float * __restrict__ y_ptr, const int C, const int T, const gdn_conv_snapshots snap) {
     const int c  = blockIdx.x * 256 + threadIdx.x;
     const int t0 = blockIdx.y * TT;
@@ -32,13 +32,22 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
     const float * state = state_ptr + (size_t) s * C * 3;
     const float * x     = x_ptr + (size_t) s * T * C;
     float *       y     = y_ptr + (size_t) s * T * C;
+    // [TAG_RS_IN_PLACE] the state can be the cache row the newest snapshot is stored over (no gathered copy), so
+    // this thread reads its channel's 3 state columns before it stores any snapshot (no restrict on state_ptr);
+    // only the first token block reads the state
+    float st[3] = { 0.0f, 0.0f, 0.0f };
+    if (t0 == 0) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) st[j] = state[c * 3 + j];
+    }
+    const auto st_at = [&](const int j) { return j == 0 ? st[0] : (j == 1 ? st[1] : st[2]); };
     if (t0 == 0) {
         for (int n = 0; n < snap.n; ++n) {
             float * d = snap.dst[n] + (size_t) s * snap.stride_seq + c * 3;
 #pragma unroll
             for (int j = 0; j < 3; ++j) {
                 const int jp = snap.col[n] + j;
-                d[j] = (jp < 3) ? state[c * 3 + jp] : x[(size_t) (jp - 3) * C + c];
+                d[j] = (jp < 3) ? st_at(jp) : x[(size_t) (jp - 3) * C + c];
             }
         }
     }
@@ -47,7 +56,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
     for (int j = 0; j < 4; ++j) wr[j] = w[c * 4 + j];
     float xw[4];
 #pragma unroll
-    for (int k = 0; k < 4; ++k) { const int jp = t0 + k; xw[k] = (jp < 3) ? state[c * 3 + jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f); }
+    for (int k = 0; k < 4; ++k) { const int jp = t0 + k; xw[k] = (jp < 3) ? st_at(jp) : ((jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f); }
     const float b = 0.0f;
     const int tend = min(T, t0 + TT);
     for (int t = t0; t < tend; ++t) {
@@ -57,7 +66,7 @@ static __global__ void __launch_bounds__(256) gdn_conv_direct_kernel(const float
         sumf += b;
         y[(size_t) t * C + c] = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
         xw[0] = xw[1]; xw[1] = xw[2]; xw[2] = xw[3];
-        const int jp = t + 4; xw[3] = (jp < 3) ? state[c * 3 + jp] : ((jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f);
+        const int jp = t + 4; xw[3] = (jp - 3) < T ? x[(size_t) (jp - 3) * C + c] : 0.0f; // jp >= 4: never the state
     }
 }
 

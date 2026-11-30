@@ -332,6 +332,12 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+
+    // [TAG_RS_IN_PLACE] every state of the ubatch already sits in its own cell: the readers read the cache, the
+    // gathers have no rows (see llama_memory_recurrent_context::get_rs_in_place)
+    bool rs_in_place = false;
+    ggml_tensor * s_copy_rows   = nullptr; // I32 [n_rs] or [0] when rs_in_place
+    ggml_tensor * s_copy_s_rows = nullptr; // I32 [n_rs] or [0] when rs_in_place, with rollback by replay
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -1560,10 +1566,14 @@ struct llm_graph_context {
                uint32_t   rs_head,
                uint32_t   rs_size,
                 int32_t   rs_zero,
-            const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
+            const llm_graph_get_rows_fn & get_state_rows = nullptr,
+                   bool   in_place = false) const;
 
     llm_graph_input_rs * build_rs_inp() const;
 
+    // [TAG_RS_IN_PLACE] the returned states can be a view of the cache (the ubatch's own cells), so callers must
+    // - expand every reader of the returned tensor before the store of the new states into s
+    // - call it once per state tensor per graph
     ggml_tensor * build_rs(
             llm_graph_input_rs * inp,
             ggml_tensor * s,

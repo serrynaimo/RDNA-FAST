@@ -9,6 +9,8 @@
 //   y = SSM_CONV(x, w)                                   taps contracted in tap order, as ssm_conv_f32
 //   [y = ADD(y, MUL(CONT(TRANSPOSE(window_lag)), tap_lag)) for lag = 0 .. n_conv - 1]    the dynamic taps
 //   [y = SCALE(ADD(cur, y))]                             the residual (folded into w in production)
-// Up to 32 tokens per sequence (decode, batched decode, verify); longer ubatches keep the separate kernels.
+//   [y = ADD(res, y)]                                    the layer's residual ADD after the attention / FFN output conv
+// Up to 32 tokens per sequence (decode, batched decode, verify) one thread walks the sequence; longer ubatches (prompts)
+// split the tokens into runs of 8 per thread (upstream #33060's short conv does the same).
 // Returns the number of nodes after node i (the CONCAT) taken by the fused kernel, 0 if none.
 int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);

@@ -199,6 +199,11 @@ public:
     int32_t  get_rs_z() const;
     uint32_t get_size() const;
 
+    // [TAG_RS_IN_PLACE] every state of the ubatch is read from its own cell (no gather); never with rollback
+    // snapshots (get_rs_snapshots), a zeroed or extra state, a pending rollback or a restored state
+    bool     get_rs_in_place() const;
+    bool     get_rs_snapshots() const; // rollback keeps per-seq snapshot groups (not replay): never in place
+
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
     ggml_tensor * get_p_l(int32_t il) const;

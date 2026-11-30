@@ -475,6 +475,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= rs_in_place == mctx->get_rs_in_place(); // [TAG_RS_IN_PLACE]
 
     return res;
 }
@@ -1300,6 +1301,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place(); // [TAG_RS_IN_PLACE]
 
     return res;
 }
@@ -1337,6 +1339,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place(); // [TAG_RS_IN_PLACE]
 
     return res;
 }
@@ -1399,6 +1402,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place(); // [TAG_RS_IN_PLACE]
 
     return res;
 }
@@ -1491,6 +1495,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place(); // [TAG_RS_IN_PLACE]
 
     return res;
 }
@@ -4341,7 +4346,8 @@ ggml_tensor * llm_graph_context::build_rs(
            uint32_t   rs_head,
            uint32_t   rs_size,
             int32_t   rs_zero,
-        const llm_graph_get_rows_fn & get_state_rows) const {
+        const llm_graph_get_rows_fn & get_state_rows,
+               bool   in_place) const {
 
     GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
@@ -4359,9 +4365,11 @@ ggml_tensor * llm_graph_context::build_rs(
 
     ggml_tensor * states_all = ggml_get_rows(ctx0, states, state_copy);
 
-    ggml_tensor * output_states = get_state_rows ?
-        get_state_rows(ctx0, states, state_copy_main) :
-        ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
+    // [TAG_RS_IN_PLACE] in place the gather has no rows (state_copy is empty) and the readers read the ubatch's own
+    // cells: a view of the cache, which the store of the new states overwrites after them (see the build_rs rules)
+    ggml_tensor * output_states = get_state_rows ? get_state_rows(ctx0, states, state_copy_main) :
+        in_place ? ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]) :
+                   ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
     ggml_build_forward_expand(gf, output_states);
 
     // copy extra states which won't be changed further (between n_seqs and n_rs)
@@ -4408,6 +4416,12 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
 
+    // [TAG_RS_IN_PLACE]
+    inp->rs_in_place   = mctx_cur->get_rs_in_place();
+    inp->s_copy_rows   = inp->rs_in_place ? ggml_view_1d(ctx0, inp->s_copy, 0, 0) : inp->s_copy;
+    inp->s_copy_s_rows = inp->s_copy_s == nullptr ? nullptr :
+                         inp->rs_in_place ? ggml_view_1d(ctx0, inp->s_copy_s, 0, 0) : inp->s_copy_s;
+
     return inp;
 }
 
@@ -4430,14 +4444,18 @@ ggml_tensor * llm_graph_context::build_rs(
     // [TAG_RS_REPLAY] replayed s states have their own gather (the current row or the replay base)
     const bool replay_s = inp->s_copy_s != nullptr && kv_state->is_replay_s(s);
 
+    // [TAG_RS_IN_PLACE] the readers read the cache when every state of the ubatch is in its own cell (F32 states
+    // only: the gather converts, a view would not); a custom getter already reads the cache, it keeps its gather
+    const bool in_place = inp->rs_in_place && !get_state_rows && s->type == GGML_TYPE_F32;
+
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
-    ggml_tensor * state_copy = replay_s ? (get_state_rows ? inp->s_copy_s_tail : inp->s_copy_s)
-                                        : (get_state_rows ? inp->s_copy_tail : inp->s_copy);
+    ggml_tensor * state_copy = replay_s ? (get_state_rows ? inp->s_copy_s_tail : in_place ? inp->s_copy_s_rows : inp->s_copy_s)
+                                        : (get_state_rows ? inp->s_copy_tail   : in_place ? inp->s_copy_rows   : inp->s_copy);
 
     return build_rs(s, state_copy, replay_s ? inp->s_copy_s_main : inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
-                    get_state_rows);
+                    get_state_rows, in_place);
 }
 
 void llm_graph_context::build_conv_state_store(

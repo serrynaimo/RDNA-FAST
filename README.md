@@ -20,7 +20,8 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 - **Fast Multi-token prediction.** The model's own MTP head drafts tokens
   ahead. When an answer repeats text from the prompt, as code edits do, n-gram
   drafting copies it up to 5x faster.
-  DFlash2, DSpine and Inkling 2's DSpark drafters are supported too. [More](#other-cards)
+  DFlash2 (for Qwen3.8 and Inkling 2), DSpine and Inkling 2's DSpark drafters
+  are supported too. [More](#other-cards)
 
 - **Prompts on the matrix cores.** Prompt processing runs on RDNA3's WMMA units
   through [rocm_wmma_gemm](https://github.com/adelj88/rocm_wmma_gemm) by Adel
@@ -56,7 +57,7 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
   a client can fall back to another server.
 
 Measured on one machine: RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB RAM,
-Windows 11, ROCm 10.1, one NVMe for models and cache. Performance reports
+Windows 11, ROCm 10.1 and 10.2, one NVMe for models and cache. Performance reports
 from other cards, filed as [Issues](https://github.com/serrynaimo/RDNA-FAST/issues),
 are appreciated.
 
@@ -135,7 +136,7 @@ RX 7900 XT and what we learned running it.
 |---|---|---:|---:|---:|---|
 | **Swift 1.5 27B** IQ4_XS | Agent work: the fastest, most reliable tool calls, vision | 15.5 GB | 96k | 60-70 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 35-55 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
-| **Inkling 2 Mini** IQ4_NL | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~46 t/s | [Recipe](docs/models/inkling-2-mini.md) |
+| **Inkling 2 Mini** IQ4_NL | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~58 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 
 Not sure? Start with Swift 1.5 27B: it is what the [Speed](#speed) numbers
 above measure.
@@ -203,7 +204,7 @@ its switches, with what each does and where it helps: [docs/FLAGS.md](docs/FLAGS
 
 Everything above is tuned and measured on an RX 7900 XT. The fast paths are on
 for every AMD card that can run their code, tuned or not; only the ones that
-would likely not help elsewhere stay limited to the RX 7900 series. Each has a
+would likely not help elsewhere stay limited to the RX 7900 series. Most have a
 switch in [Environment variables](docs/FLAGS.md#environment-variables).
 
 - **Any backend (CPU, Vulkan, other GPUs).** The slot ranges on the shared
@@ -229,6 +230,13 @@ switch in [Environment variables](docs/FLAGS.md#environment-variables).
   2- and 3-bit types at 2 to 8 tokens (an MTP verify, parallel slots), as the
   stock code does on NVIDIA and older AMD cards. Thread layouts and block
   counts were tuned on gfx1100.
+- **RDNA3 and RDNA4: small batches on the matrix cores.** Batches of a few
+  tokens up to 16 (parallel slots, a drafted block) of Q4_K, Q5_K, Q6_K and
+  IQ4_NL weights run through llama.cpp's few-row int8 WMMA kernel. On the
+  RX 7000 series it takes over from the two-row decode at 4 tokens for Q4_K and
+  Q5_K, 5 for Q6_K and 9 for IQ4_NL, where it measured faster; RDNA3.5 and
+  RDNA4 use llama.cpp's own tables. Qwen3.8-27B Q4_K_M on the RX 7900 XT, decode
+  with 4 / 8 / 16 parallel sequences: +14% / +73% / +16%.
 - **RDNA3 and RDNA3.5:** the WMMA GEMM for prompts. Its configurations are
   tuned for gfx1100 and gfx1151; gfx1101 and gfx1102 build with the gfx1100
   ones, gfx1103, gfx1150 and gfx1152 with the gfx1151 ones.
@@ -258,11 +266,12 @@ switch in [Environment variables](docs/FLAGS.md#environment-variables).
   the default; DFlash2 is for code-heavy work on a bigger card. Tencent's
   DSpine drafter for Qwen3.8-27B loads the same way: on the CPU it accepts as
   many tokens per pass as DFlash2; it has not run on a GPU yet. Inkling 2
-  Mini's own DSpark drafter (`--spec-type draft-dspark`, 737 MB, 1.6 GB more
-  VRAM) raises greedy answers from 54 to 67 t/s at 16k with one slot (code 74,
-  prose 57), and to 59 at temperature 1 with probabilistic drafting; with two
-  requests at once it is slower than none.
-  [Flags](docs/FLAGS.md#block-drafters)
+  Mini has two block drafters: its own DSpark (`--spec-type draft-dspark`,
+  737 MB, 1.6 GB more VRAM) and incoai's DFlash2 (`--spec-type draft-dflash
+  --spec-draft-n-max 3`, Q8_0 538 MB, 1.0 GB more VRAM). At 16k with one slot
+  they raise greedy answers from 70 t/s to 80 (DSpark) and 102 (DFlash2: code
+  116, prose 91). With four requests on two slots, DSpark is 25% slower than
+  none and DFlash2 7% slower. [Flags](docs/FLAGS.md#block-drafters)
 - **Settings.** `-c`, `-ub 2048` and the VRAM split in this README are sized
   for 20 GB of VRAM. The speed tables are for the RX 7900 XT.
 
