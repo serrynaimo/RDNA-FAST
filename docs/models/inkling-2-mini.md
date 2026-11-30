@@ -39,14 +39,15 @@ Sampling comes from the model file (Thinking Machines' defaults), so there is no
 
 ## Speed
 
-RX 7900 XT 20 GB, ROCm 10.2, the command above, November 2026.
+RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 30 November 2026 (v1.0.6).
 
 | | |
 | --- | ---: |
-| 15.5k-token prompt | 1,005 t/s |
-| Answers | 46 t/s |
-| Answers that copy from the context | 59-69 t/s |
-| VRAM | 18.8 GB, nothing spilled to shared memory |
+| 3.9k-token prompt | 1,307 t/s |
+| 15.5k-token prompt | 1,149 t/s |
+| Answers | 58 t/s |
+| Answers that copy from the context | 117 t/s |
+| VRAM after the 15.5k prompt | 18.9 GB, nothing spilled to shared memory |
 
 ## What we learned
 
@@ -56,13 +57,27 @@ RX 7900 XT 20 GB, ROCm 10.2, the command above, November 2026.
   prompt). RDNA-FAST builds it one head at a time for long batches, with the same results, which makes 128k fit.
 - **One gather for the distance bias.** RDNA-FAST gathers the bias straight into the layout the attention reads;
   llama.cpp transposes the table, gathers, and transposes the result back. Prompts run 13-49% faster.
-- **Keep `-ub 512` at 128k.** The batch size sets the size of that bias. Projected VRAM: 18.1 GB at `-ub 256`,
-  18.5 GB at 512, 19.5 GB at 1024 (too close to the card's 20 GB beside a desktop).
+- **Fewer, fused kernels.** A token runs 48 layer passes of small kernels. Fusing Inkling's SiTU gate, loop
+  controllers, depth mix and short convolution (after unslothai's llama.cpp, MIT) cut the kernels per answer token from
+  about 4,800 to 3,100: answers 16% faster, prompts 9-13%. The fusions and kernels of the 30 November sync added
+  another 7% to answers.
+- **Keep `-ub 512` with the IQ4_NL.** `-ub 768 -b 2304` (three full batches per chunk) makes prompts 5-8% faster, but
+  takes 19.4 GB after a 15.5k prompt against 18.9 GB, and one of two starts on an empty card landed 1.7 GB in shared
+  memory.
+- **An IQ4_XS saves 0.4 GB.** We serve an IQ4_XS made from ggml-org's BF16 with their imatrix and their IQ4_NL recipe,
+  only the gate and up experts of layers 0-19 at IQ4_XS (17.2 GB, not published). Against a Q8_0 it scores like the
+  IQ4_NL (mean KL divergence 0.0113 against 0.0116) and leaves room for `-ub 768 -b 2304`.
 - **N-gram drafting.** The GGUF has no draft head. `--spec-type ngram-map-k4v` drafts from the context where the
-  answer repeats it: an answer that copies a list runs at 59-69 t/s instead of 46 (127 t/s with one slot). Other
-  answers get no drafts and lose nothing.
+  answer repeats it: an answer that copies a text runs at about 120 t/s instead of 58. Other answers get no drafts and
+  lose nothing.
 - **Experts in the short-row shape.** At one token the RX 7900 XT ran each expert row with 8 warps, most of them idle
   on Inkling's short rows; one warp per row and four rows per block made answers 7% faster.
+- **Two slots without a tax.** Each slot attends only over its own range of the shared pool, so a 35k-token
+  conversation in the other slot no longer slows the active one: prompts 732 to 1,301 t/s, answers 49.6 to 54.4 t/s.
+- **Block drafters on bigger cards.** On a 24 GB card, incoai's DFlash2 drafter (Q8_0, 538 MB, 1.0 GB more VRAM) makes
+  one request's greedy answers at 16k 46% faster (70 to 102 t/s), Inkling's own DSpark 15% (80 t/s). With two requests
+  at once both are slower than none, and neither fits beside 128k and two slots in 20 GB.
+  [Flags](../FLAGS.md#block-drafters)
 - **Tool calls work for plain requests.** Asked to "check the weather in Singapore", it calls the tool. Asked to say
   what it will do first and then call the tool, it writes the sentence and ends its turn without the call (0 of 3).
   Two things change that: `"tool_choice": "required"` makes it call every time (3 of 3, after the sentence), and a
