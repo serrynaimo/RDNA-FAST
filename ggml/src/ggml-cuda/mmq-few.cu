@@ -1358,6 +1358,16 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
+    // TEMPORARY A/B switch for the 11-30 sync window (to be removed after the measurement, defaults not flags):
+    // GGML_CUDA_NO_MMQ_FEW=1 keeps the dispatch from before the few-row MMQ (MMVQ / MMQ) in the same binary.
+    static const bool disabled = [] {
+        const char * v = getenv("GGML_CUDA_NO_MMQ_FEW");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    if (disabled) {
+        return false;
+    }
+
     const int64_t ncols     = ids ? ids->ne[1] : src1->ne[1];
     const int     min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr);
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
