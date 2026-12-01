@@ -9,8 +9,8 @@ so a long context costs little memory.
 
 ## Files
 
-- [`Inkling-2-Mini-IQ4_NL.gguf`](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/blob/main/Inkling-2-Mini-IQ4_NL.gguf)
-  (17.6 GB) from ggml-org.
+- [`Inkling-2-Mini-NVFP4.gguf`](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/blob/main/Inkling-2-Mini-NVFP4.gguf)
+  (17.6 GB) from ggml-org: the experts as Thinking Machines released them, everything else at Q8_0.
 - [`mmproj-Inkling-2-Mini-Q8_0.gguf`](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/blob/main/mmproj-Inkling-2-Mini-Q8_0.gguf)
   (0.35 GB) for vision.
 
@@ -24,7 +24,7 @@ set "PATH=C:\TheRock\rocm-10.2\bin;%PATH%"
 set GGML_CUDA_NO_PINNED=1
 set LLAMA_MAX_QUEUED=3
 
-llama-server -m Inkling-2-Mini-IQ4_NL.gguf --mmproj mmproj-Inkling-2-Mini-Q8_0.gguf --no-mmproj-offload ^
+llama-server -m Inkling-2-Mini-NVFP4.gguf --mmproj mmproj-Inkling-2-Mini-Q8_0.gguf --no-mmproj-offload ^
   -dev ROCm0 -ngl 999 -fa on --jinja --load-mode dio --gpu-keepalive-ms 2000 ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
   -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 ^
@@ -39,14 +39,14 @@ Sampling comes from the model file (Thinking Machines' defaults), so there is no
 
 ## Speed
 
-RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 30 November 2026 (v1.0.6).
+RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 1 December 2026 (main after v1.0.6).
 
 | | |
 | --- | ---: |
-| 3.9k-token prompt | 1,307 t/s |
-| 15.5k-token prompt | 1,149 t/s |
+| 3.9k-token prompt | 1,226 t/s |
+| 15.5k-token prompt | 1,082 t/s |
 | Answers | 58 t/s |
-| Answers that copy from the context | 117 t/s |
+| Answers that copy from the context | 156 t/s |
 | VRAM after the 15.5k prompt | 18.9 GB, nothing spilled to shared memory |
 
 ## What we learned
@@ -61,14 +61,23 @@ RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 30 November 2026
   controllers, depth mix and short convolution (after unslothai's llama.cpp, MIT) cut the kernels per answer token from
   about 4,800 to 3,100: answers 16% faster, prompts 9-13%. The fusions and kernels of the 30 November sync added
   another 7% to answers.
-- **Keep `-ub 512` with the IQ4_NL.** `-ub 768 -b 2304` (three full batches per chunk) makes prompts 5-8% faster, but
-  takes 19.4 GB after a 15.5k prompt against 18.9 GB, and one of two starts on an empty card landed 1.7 GB in shared
-  memory.
-- **An IQ4_XS saves 0.4 GB.** We serve an IQ4_XS made from ggml-org's BF16 with their imatrix and their IQ4_NL recipe,
-  only the gate and up experts of layers 0-19 at IQ4_XS (17.2 GB, not published). Against a Q8_0 it scores like the
-  IQ4_NL (mean KL divergence 0.0113 against 0.0116) and leaves room for `-ub 768 -b 2304`.
+- **NVFP4 keeps the experts as released.** Thinking Machines ship the experts of layers 0-19 in NVFP4 (4-bit values
+  with a scale for every 16) and those of layers 20-23 in MXFP8. ggml-org's NVFP4 GGUF keeps the NVFP4 experts as they
+  are and stores the rest at Q8_0; their IQ4_NL rounds the same experts a second time. Against a Q8_0, at the same
+  17.6 GB: mean KL divergence 0.0055 for the NVFP4 and 0.0113 for the IQ4_NL, the same top token 97.4% and 96.2% of
+  the time. The RX 7900 XT has no FP4 math, so NVFP4 unpacks to 8-bit integers like any 4-bit quant: answers run as
+  fast as with the IQ4_NL, prompts about 6% slower. With a scale for every 16 weights, the expert kernel for prompt
+  batches scales the matrix cores' results twice as often as for the IQ4_NL (17-20% slower per call). RDNA-FAST loads
+  NVFP4's prompt tiles the way its own ROCmFP4 kernels do, a whole warp reading one row, which made these prompts 4-5%
+  faster.
+- **Keep `-ub 512`.** `-ub 768 -b 2304` (three full batches per chunk) makes prompts 5-8% faster, but takes 19.4 GB
+  after a 15.5k prompt against 18.9 GB, and one of two IQ4_NL starts on an empty card landed 1.7 GB in shared memory.
+- **An IQ4_XS for faster prompts.** We serve an IQ4_XS made from ggml-org's BF16 with their imatrix and their IQ4_NL
+  recipe, only the gate and up experts of layers 0-19 at IQ4_XS (17.2 GB, not published). It scores like the IQ4_NL
+  (mean KL divergence 0.0117 against 0.0113) and saves 0.4 GB, which leaves room for `-ub 768 -b 2304`: prompts run
+  at 1,426 and 1,242 t/s, 15-16% faster than the NVFP4 with the command above, at twice its KL divergence.
 - **N-gram drafting.** The GGUF has no draft head. `--spec-type ngram-map-k4v` drafts from the context where the
-  answer repeats it: an answer that copies a text runs at about 120 t/s instead of 58. Other answers get no drafts and
+  answer repeats it: an answer that copies a text runs at 110-160 t/s instead of 58. Other answers get no drafts and
   lose nothing.
 - **Experts in the short-row shape.** At one token the RX 7900 XT ran each expert row with 8 warps, most of them idle
   on Inkling's short rows; one warp per row and four rows per block made answers 7% faster.
