@@ -166,6 +166,8 @@ static void load_config(const std::string & path, classifier_config & c) {
         str(l, "prompt", c.lt_prompt); str(l, "prompt_no_state", c.lt_prompt_no_state); str(l, "empty_state", c.lt_empty_state);
         str(l, "option_line", c.lt_option_line); str(l, "state_format", c.lt_state_format); str(l, "score_format", c.lt_score_format);
         str(l, "noul_instructions", c.lt_noul_instructions); str(l, "bare_keys", c.lt_bare_keys);
+        str(l, "default_instructions", c.lt_default_instructions); str(l, "noul_format", c.lt_noul_format);
+        str(l, "value_format", c.lt_value_format);
         num(l, "json_index_min", c.lt_json_index_min);
         flag("true_first", c.lt_true_first); flag("same_as_name", c.lt_same_as_name); flag("strip", c.lt_strip);
         flag("share_prefix", c.lt_share_prefix);
@@ -195,6 +197,7 @@ static void load_config(const std::string & path, classifier_config & c) {
             throw std::runtime_error("letter classifier: letter.prompt needs {options} and letter.option_line needs {letter}");
         }
         if (c.lt_state_format != "text" && c.lt_state_format != "json") { throw std::runtime_error("letter.state_format must be text or json"); }
+        if (c.lt_value_format != "text" && c.lt_value_format != "json") { throw std::runtime_error("letter.value_format must be text or json"); }
         if (c.lt_bare_keys != "none" && c.lt_bare_keys != "positional" && c.lt_bare_keys != "bare") {
             throw std::runtime_error("letter.bare_keys must be none, positional or bare");
         }
@@ -899,8 +902,13 @@ json server_classifier::classify_letter(const json & body, json * history) {
     }
     const bool blank = strip(state).empty();
 
+    // instructions / descriptions: a string as it is; anything else as labelled lines, or with value_format json as
+    // Python's json.dumps writes it (the Decision 3.0 / Meteor prompts)
+    auto value = [&](const json & v) {
+        return cfg.lt_value_format == "json" && !v.is_string() && !v.is_null() ? render_json(v, 0) : render(v);
+    };
     auto described = [&](const std::string & name, const json & desc, const std::string & format) {
-        std::string d = render(desc);
+        std::string d = value(desc);
         if (cfg.lt_strip) { d = strip(d); }
         if (d.empty() || (cfg.lt_same_as_name && norm_label(d) == norm_label(name))) { return name; }
         return expand(format, { { "name", &name }, { "desc", &d } });
@@ -916,12 +924,13 @@ json server_classifier::classify_letter(const json & body, json * history) {
         encoded_question e;
         e.id = qid; e.type = type;
         const json crit = q.contains("criteria") ? q.at("criteria") : json();
-        std::string instr = render(q.contains("instructions") ? q.at("instructions") : json());
+        std::string instr = value(q.contains("instructions") ? q.at("instructions") : json());
         if (cfg.lt_strip) { instr = strip(instr); }
         if (type == "boolean") {
             if (!crit.is_null() && !crit.is_object()) { throw std::invalid_argument(qid + ": boolean criteria may only hold false/true"); }
-            const std::string no  = described(cfg.label_false, crit.is_object() && crit.contains("false") ? crit.at("false") : json(), cfg.option_format);
-            const std::string yes = described(cfg.label_true,  crit.is_object() && crit.contains("true")  ? crit.at("true")  : json(), cfg.option_format);
+            const std::string & fmt = cfg.lt_noul_format.empty() ? cfg.option_format : cfg.lt_noul_format;
+            const std::string no  = described(cfg.label_false, crit.is_object() && crit.contains("false") ? crit.at("false") : json(), fmt);
+            const std::string yes = described(cfg.label_true,  crit.is_object() && crit.contains("true")  ? crit.at("true")  : json(), fmt);
             if (cfg.lt_true_first) { e.keys = { "true", "false" }; e.opts = { yes, no }; } else { e.keys = { "false", "true" }; e.opts = { no, yes }; }
             if (instr.empty()) { instr = cfg.lt_noul_instructions; }
         } else if (type == "choice") {
@@ -969,6 +978,7 @@ json server_classifier::classify_letter(const json & body, json * history) {
         } else {
             throw std::invalid_argument(qid + ": unsupported question type '" + type + "' (choice, noul, score)");
         }
+        if (instr.empty()) { instr = cfg.lt_default_instructions; }
         if ((int) e.opts.size() > LETTERS * LETTERS) { throw std::invalid_argument(string_format("%s: at most %d options", qid.c_str(), LETTERS * LETTERS)); }
         for (auto & o : e.opts) { o = escape_user(o); }
         e.text = state + '\x1f' + escape_user(instr);

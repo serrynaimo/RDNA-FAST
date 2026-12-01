@@ -42,10 +42,12 @@ class VllmD3Model(PplxDeciderModel):
     _STATE = "{{ '(empty)' if state is none or state == '' else (state if state is string else state | tojson) }}"
     _FINAL = "Reply with only the code of the best option."
 
+    _PROMPT = "d3"   # decision_config.json "prompt"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         decision = self.hparams["decision"]
-        if decision.get("prompt") != "d3" or decision.get("attention_mode") != "noncausal_full_attention" or decision.get("pooling") != "last":
+        if decision.get("prompt") != self._PROMPT or decision.get("attention_mode") != "noncausal_full_attention" or decision.get("pooling") != "last":
             raise ValueError("unsupported Decision 3.0 configuration")
 
     def set_gguf_parameters(self):
@@ -58,3 +60,31 @@ class VllmD3Model(PplxDeciderModel):
 class VllmD3VisionModel(PplxDeciderVisionModel):
     # d3_runtime.py reads an image at 65536 to 1638400 pixels
     _IMAGE_PIXELS = (65_536, 1_638_400)
+
+
+# [RDNA-FAST] PKU-KCL-Meteor (chiranko/PKU-KCL-Meteor-v1.5-2B, meteor/prompt.py + meteor/model.py of the model repo):
+# the Decision 3.0 format under its own format id. The same system prompt, state / question / options layout,
+# single-token codes A, B, .. read by a [255, n_embd] readout at the last prompt position, full attention layers
+# that see the whole prompt. Text only, so no vision model is registered.
+def _is_meteor_checkpoint(dir_model: Path) -> bool:
+    if not (dir_model / "decision_config.json").is_file():
+        return False
+    with open(dir_model / "decision_config.json", encoding="utf-8") as f:
+        return json.load(f).get("format_id") == "meteor-code-readout-v1"
+
+
+@ModelBase.register_hparams_loader(_is_meteor_checkpoint)
+def _load_meteor_hparams(dir_model: Path) -> dict[str, Any]:
+    logger.info("gguf: detected PKU-KCL-Meteor checkpoint (the Decision 3.0 format)")
+    hparams = ModelBase.load_hparams(dir_model, False, guess=False)
+    hparams["architectures"] = ["MeteorDecisionModel"]
+    with open(dir_model / "decision_config.json", encoding="utf-8") as f:
+        hparams["decision"] = json.load(f)
+    return hparams
+
+
+@ModelBase.register("MeteorDecisionModel")
+@ModelBase.example("chiranko/PKU-KCL-Meteor-v1.5-2B")
+class MeteorDecisionModel(VllmD3Model):
+    model_arch = gguf.MODEL_ARCH.QWEN35
+    _PROMPT = "meteor"

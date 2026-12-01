@@ -58,6 +58,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "DeciLMForCausalLM": "deci",
     "PplxDeciderModel": "pplx_decider",
     "VllmD3Model": "vllm_d3",
+    "MeteorDecisionModel": "vllm_d3",
     "DeepseekForCausalLM": "deepseek",
     "DeepseekOCRForCausalLM": "deepseek",
     "DeepseekV2ForCausalLM": "deepseek",
