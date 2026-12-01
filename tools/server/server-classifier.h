@@ -84,6 +84,9 @@ struct classifier_config {
     std::string lt_score_format    = "{desc}";              // "{name}" is the level index
     bool        lt_true_first      = false;                 // yes/no shown as yes, no
     std::string lt_noul_instructions = "";                  // instructions of a yes/no question that has none
+    std::string lt_default_instructions = "";               // instructions of any question that has none (noul_instructions wins)
+    std::string lt_noul_format     = "";                    // a described yes/no option ("{name}" label, "{desc}"); "" = option_format
+    std::string lt_value_format    = "text";                // instructions / descriptions that are not strings: text | json
     // choice options whose keys only number them: none | positional (a, b, .. / o27: drop a leading "a: ")
     //                                             | bare (A, 1, (b), option_3 .., all described: show the description alone)
     std::string lt_bare_keys       = "none";
