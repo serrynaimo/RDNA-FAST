@@ -373,6 +373,7 @@ llama_context::llama_context(
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
     cparams.moe_cache_size = params.moe_cache_size;
+    cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
     // [TAG_EXPERT_HANDOFF]
     cparams.expert_cache        = params.expert_cache;
@@ -3109,6 +3110,13 @@ uint32_t llama_context::graph_max_nodes() const {
     // which the per-tensor estimates above do not cover for models with few tensors per layer
     if (cparams.moe_cache_size > 0) {
         res += 32u*model.hparams.n_layer_all;
+    }
+
+    // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+    // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
+    // models with few tensors per layer (e.g. fused QKV)
+    if (cparams.kv_quantized) {
+        res += 16u*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
