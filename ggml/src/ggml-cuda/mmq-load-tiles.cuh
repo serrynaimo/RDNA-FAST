@@ -1769,6 +1769,61 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
     float * x_df = (float *) (x_qs + txs.qs);
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
+#if defined(AMD_WMMA_AVAILABLE)
+    // [TAG_NVFP4_RDNA_LOAD] RDNA3/RDNA4: the access pattern of the ROCmFP4 loader (ggml_cuda_mmq_load_tiles_rocmfp4) for
+    // NVFP4 blocks. The generic loader below gives each thread a whole 64-value block, so 4 threads share a row and every
+    // thread makes 8 strided 4-byte reads of codes plus one of scales. Here one row's 4 blocks of the 256-wide K slice
+    // go to 32 lanes, one 32-bit word of packed codes each, so a warp's code reads cover one contiguous 144-byte stretch;
+    // then one lane per block reads its 4 UE4M3 scales as one word. Same SRAM layout and values as the generic loader,
+    // so the dot product (ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma) and the results are unchanged.
+    {
+        constexpr int words_per_block = QK_NVFP4 / 8;                                  // 8 words of 8 codes
+        constexpr int blocks_per_row  = MMQ_ITER_K / QK_NVFP4;                         // 4
+        constexpr int lanes_per_row   = blocks_per_row * words_per_block;              // 32
+        static_assert(warp_size % lanes_per_row == 0, "a row's code words must fill whole lanes of a warp");
+        constexpr int rows_per_warp_q = warp_size / lanes_per_row;
+        const int lane = threadIdx.x % lanes_per_row;
+        const int kbq  = lane / words_per_block;
+        const int w    = lane % words_per_block;
+        // word w holds bytes 4*(w%2)..+3 of sub-block w/2: low nibbles = values 4*(w%2)..+3, high = 8 + the same
+        const int k0   = 16*kbq + 4*(w / 2) + (w % 2);
+
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += rows_per_warp_q*nwarps) {
+            int i = i0 + threadIdx.y*rows_per_warp_q + threadIdx.x / lanes_per_row;
+
+            if constexpr (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_nvfp4 * bxi = (const block_nvfp4 *) x + kb0 + i*stride + kbq;
+            const int2 v = get_int_from_table_16(reinterpret_cast<const uint32_t *>(bxi->qs)[w], kvalues_mxfp4);
+            x_qs[i*sram_stride + k0 + 0] = v.x;
+            x_qs[i*sram_stride + k0 + 2] = v.y;
+        }
+
+        constexpr int rows_per_warp_d = warp_size / blocks_per_row;
+        const int kbd = threadIdx.x % blocks_per_row;
+
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += rows_per_warp_d*nwarps) {
+            int i = i0 + threadIdx.y*rows_per_warp_d + threadIdx.x / blocks_per_row;
+
+            if constexpr (fallback) {
+                i = min(i, i_max);
+            }
+
+            const block_nvfp4 * bxi = (const block_nvfp4 *) x + kb0 + i*stride + kbd;
+            const uint32_t d4 = *reinterpret_cast<const uint32_t *>(bxi->d);
+#pragma unroll
+            for (int s = 0; s < QK_NVFP4 / QK_NVFP4_SUB; ++s) {
+                x_df[i*sram_stride + 4*kbd + s] = ggml_cuda_ue4m3_to_fp32((d4 >> (8*s)) & 0xFF);
+            }
+        }
+        return;
+    }
+#endif // defined(AMD_WMMA_AVAILABLE)
+
     constexpr int threads_per_row = MMQ_ITER_K / QK_NVFP4;
     constexpr int rows_per_warp = warp_size / threads_per_row;
     const int kbx = threadIdx.x % threads_per_row;
