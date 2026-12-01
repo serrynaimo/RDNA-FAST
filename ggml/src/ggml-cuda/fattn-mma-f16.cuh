@@ -856,7 +856,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     const int i = i0 + T_C_KQ::get_j(l);
                     const int j = ((threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l)) / ncols2;
 
-                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
+                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*__half2float(tile_mask[j*(nbatch_fa + 8) + i]);
                 }
 #else
 #pragma unroll
@@ -2009,7 +2009,7 @@ static __global__ void flash_attn_ext_f16(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 
 #if defined(AMD_WMMA_AVAILABLE)
-    if (ncols1*ncols2 < 16 || ncols2 == 1 || DKQ > 576) {   // [TAG_FA_WMMA_RDNA4] fattn.cu picks the heads
+    if (ncols1*ncols2 < 16 || DKQ > 576) {   // [TAG_FA_WMMA_RDNA4] fattn.cu picks the heads
         NO_DEVICE_CODE;
         return;
     }
