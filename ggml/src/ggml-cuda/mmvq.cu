@@ -1052,7 +1052,7 @@ static __global__ void mul_mat_vec_q(
         gate_bias     = (const float *) fusion.gate_bias;
         active_glu    = fusion.glu_op;
         glu_limit     = fusion.glu_limit;
-        if constexpr (type == GGML_TYPE_NVFP4) {
+        if constexpr (ggml_cuda_type_has_x_scale(type)) {
             use_scale      = fusion.x_scale    != nullptr;
             use_gate_scale = fusion.gate_scale != nullptr && use_gate;
             x_scale        = (const float *) fusion.x_scale;
@@ -1086,7 +1086,7 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
             }
-            if constexpr (type == GGML_TYPE_NVFP4) {
+            if constexpr (ggml_cuda_type_has_x_scale(type)) {
                 if (use_scale) {
                     x_scales = x_scale[ids ? channel_x : 0];
                 }
@@ -1227,14 +1227,14 @@ static __global__ void mul_mat_vec_q(
             if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst)) {
                 float result = tmp[j][i];
                 if constexpr (has_fusion) {
-                    if constexpr (type == GGML_TYPE_NVFP4) {
+                    if constexpr (ggml_cuda_type_has_x_scale(type)) {
                         result *= x_scales;
                     }
                     result += x_biases[j];
                     if constexpr (has_gate) {
                         if (use_gate) {
                             float gate_value = tmp_gate[j][i];
-                            if constexpr (type == GGML_TYPE_NVFP4) {
+                            if constexpr (ggml_cuda_type_has_x_scale(type)) {
                                 gate_value *= gate_scales;
                             }
                             gate_value += gate_biases[j];
@@ -1269,7 +1269,7 @@ static __global__ void mul_mat_vec_q(
     if constexpr (!has_gate) {
         GGML_UNUSED_VARS(use_gate, use_gate_bias, active_glu, glu_limit, gate_bias);
     }
-    if constexpr (type != GGML_TYPE_NVFP4) {
+    if constexpr (!ggml_cuda_type_has_x_scale(type)) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
     }
 }
@@ -1323,7 +1323,7 @@ static __global__ void mul_mat_vec_q_moe(
         gate_bias  = (const float *) fusion.gate_bias;
         active_glu = fusion.glu_op;
         glu_limit  = fusion.glu_limit;
-        if constexpr (type == GGML_TYPE_NVFP4) {
+        if constexpr (ggml_cuda_type_has_x_scale(type)) {
             x_scale    = (const float *) fusion.x_scale;
             gate_scale = (const float *) fusion.gate_scale;
         }
@@ -1403,7 +1403,7 @@ static __global__ void mul_mat_vec_q_moe(
         if constexpr (has_fusion) {
             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
 
-            if constexpr (type == GGML_TYPE_NVFP4) {
+            if constexpr (ggml_cuda_type_has_x_scale(type)) {
                 if (x_scale) {
                     result *= x_scale[channel_x];
                 }
@@ -1413,7 +1413,7 @@ static __global__ void mul_mat_vec_q_moe(
             }
             if (use_gate) {
                 float gate_value = tmp_gate[threadIdx.x];
-                if constexpr (type == GGML_TYPE_NVFP4) {
+                if constexpr (ggml_cuda_type_has_x_scale(type)) {
                     if (gate_scale) {
                         gate_value *= gate_scale[channel_x];
                     }
@@ -1445,7 +1445,7 @@ static __global__ void mul_mat_vec_q_moe(
 
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, tmp_gate, vgate, x_bias, gate_bias, active_glu, glu_limit, x_scale, gate_scale);
-    } else if constexpr (type != GGML_TYPE_NVFP4) {
+    } else if constexpr (!ggml_cuda_type_has_x_scale(type)) {
         GGML_UNUSED_VARS(x_scale, gate_scale);
     }
 }
@@ -2151,9 +2151,9 @@ void ggml_cuda_mul_mat_vec_q(
 #else
         GGML_ASSERT(  ids || dst->ne[1] == 1);
 #endif
-        // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
-        // non-negligible for some models such as gpt-oss-20b
-        GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
+        // Scale fusion is only allowed for the types of ggml_cuda_type_has_x_scale ([TAG_X_SCALE_ROCMFP4]) as the cost of
+        // checking this at run-time in the prologue is non-negligible for some models such as gpt-oss-20b
+        GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || ggml_cuda_type_has_x_scale(src0->type));
 
         if (fusion->shared_up) {
             GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);

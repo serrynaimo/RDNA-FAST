@@ -14675,6 +14675,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             true, 16, 8, b, false, true, false));
     }
 
+    // [TAG_X_SCALE_ROCMFP4] the per-tensor / per-expert weight scale fused into MMVQ for the ROCmFP4 types (quants made
+    // from NVFP4 checkpoints keep the .scale tensors), one token and the spec-decoding batches
+    for (ggml_type type : { GGML_TYPE_Q4_0_ROCMFP4, GGML_TYPE_Q4_0_ROCMFP4_FAST }) {
+        for (bool use_id : { false, true }) {
+            for (bool b : { false, true }) {
+                if (!use_id && b) {
+                    continue;
+                }
+                for (bool with_gate : { false, true }) {
+                    for (bool with_bias : { false, true }) {
+                        if (!with_gate && !with_bias) {
+                            continue;
+                        }
+                        for (int64_t m_batch : { 1, 2, 4, 8 }) {
+                            test_cases.emplace_back(new test_mul_mat_vec_fusion(type, GGML_GLU_OP_SWIGLU, m_batch, 32, 256,
+                                use_id, 16, 8, b, with_bias, with_gate, true, {1, 1}));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
     // columns on both sides of the 8 and 16 column tiles
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
@@ -15804,6 +15827,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 16, 16, 1 }, 1e-12f, false, false));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 2, 1e-12f, true));
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
+    }
+
+    // [TAG_INKLING_EXPERTS_PERF] Inkling 2 Mini's routed experts, 128 of them, top 8: gate_up 2304 -> 2304 (one input per
+    // token for all 8) and down 1152 -> 2304 (one input per expert), at one token, an n-gram verify of 5 and a 768-token
+    // batch; the checkpoint's NVFP4 against the IQ4 quants and the ROCmFP4 types (IQ4_XS needs rows of 256: gate_up only)
+    for (ggml_type t : { GGML_TYPE_NVFP4, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_0_ROCMFP4, GGML_TYPE_Q4_0_ROCMFP4_FAST }) {
+        for (int64_t k : { 2304, 1152 }) {
+            if (t == GGML_TYPE_IQ4_XS && k % 256 != 0) {
+                continue;
+            }
+            for (int64_t n : { 1, 5, 768 }) {
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 8, k == 2304, 2304, n, k));
+            }
+        }
     }
 
     return test_cases;

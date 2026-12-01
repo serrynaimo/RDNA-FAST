@@ -2,6 +2,13 @@
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
+// [TAG_X_SCALE_ROCMFP4] the weight types whose MMVQ applies a fused per-tensor or per-expert weight scale (the MUL of a
+// `.scale` tensor after the matmul): NVFP4 checkpoints carry one, and so do ROCmFP4 quants made from them, because
+// llama-quantize keeps the `.scale` tensors. Compile-time, so the other types keep a prologue without the check.
+static constexpr __host__ __device__ bool ggml_cuda_type_has_x_scale(const ggml_type type) {
+    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q4_0_ROCMFP4 || type == GGML_TYPE_Q4_0_ROCMFP4_FAST;
+}
+
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
