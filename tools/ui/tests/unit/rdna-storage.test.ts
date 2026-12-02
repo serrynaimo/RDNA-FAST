@@ -1,4 +1,10 @@
-import { loadPeaks, noteModelFile, readPart, writePart } from '$lib/rdna/storage';
+import {
+	loadEarlierFilePeaks,
+	loadPeaks,
+	noteModelFile,
+	readPart,
+	writePart
+} from '$lib/rdna/storage';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // the page's parts are kept per model FILE under a router id (owner, 2026-11-07): Flash-Next tried under
@@ -8,9 +14,9 @@ const SWIFT = 'E:\\Models\\ukisai\\Swift-1.5-IQ4_XS\\Swift-1.5-Qwen3.8-27B-IQ4_X
 const FNX =
 	'E:\\Models\\ukisai\\Swift-1.5-Flash-Next-Q2_0\\Swift-Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf';
 const store = new Map<string, string>();
-const peaks = (v: number) => ({
+const peaks = (v: number, t = 1) => ({
 	decode: {},
-	decodeNoCopy: { 98304: { t: 1, v } },
+	decodeNoCopy: { 98304: { t, v } },
 	decodeResetAt: 0,
 	prefill: {},
 	prefillResetAt: 0
@@ -22,6 +28,10 @@ beforeEach(() => {
 	store.clear();
 	vi.stubGlobal('localStorage', {
 		getItem: (k: string) => store.get(k) ?? null,
+		key: (i: number) => [...store.keys()][i] ?? null,
+		get length() {
+			return store.size;
+		},
 		removeItem: (k: string) => store.delete(k),
 		setItem: (k: string, v: string) => store.set(k, v)
 	});
@@ -69,6 +79,26 @@ describe('storage per model file', () => {
 		noteModelFile(id, SWIFT, 'Swift-1.5-Qwen3.8-27B');
 		expect(Object.values(loadPeaks(id).decodeNoCopy)[0]?.v).toBe(60);
 		expect(readPart<unknown[]>(id, 'bench')).toHaveLength(1);
+	});
+
+	// the sidebar card (owner, 2026-12-02): a new file without peaks borrows the newest earlier file's, the
+	// status page's own data stays per file
+	it('lends a new file the peaks of the file the id served last', () => {
+		const id = `${ID}#${n++}`;
+		const NVFP4 = 'E:\\Models\\ggml-org\\Inkling-2-Mini-NVFP4\\Inkling-2-Mini-NVFP4.gguf';
+		const other = `${id}-b`; // an id that starts with this one's: its files are not this id's
+
+		noteModelFile(other, SWIFT, 'Swift-1.5-Qwen3.8-27B');
+		writePart(other, 'peaks', peaks(99, 9));
+		noteModelFile(id, SWIFT, 'Swift-1.5-Qwen3.8-27B');
+		expect(loadEarlierFilePeaks(id)).toBeNull();
+		writePart(id, 'peaks', peaks(60, 1));
+		noteModelFile(id, FNX, 'Swift-Qwen3.8-Flash-Next-GSQ-RCO');
+		writePart(id, 'peaks', peaks(30, 5));
+		noteModelFile(id, NVFP4, 'Inkling-2-Mini');
+
+		expect(loadPeaks(id).decodeNoCopy).toEqual({});
+		expect(Object.values(loadEarlierFilePeaks(id)?.decodeNoCopy ?? {})[0]?.v).toBe(30);
 	});
 
 	it('hands data without a bench to the first file that comes up', () => {

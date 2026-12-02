@@ -173,8 +173,69 @@ export function emptyPeaks(): PeaksMemory {
 }
 
 export function loadPeaks(modelId: string): PeaksMemory {
-	const v = readPart<PeaksMemory>(modelId, 'peaks');
+	return parsePeaks(readPart<PeaksMemory>(modelId, 'peaks'));
+}
 
+function storedKeys(): string[] {
+	try {
+		if (typeof localStorage === 'undefined') return [];
+
+		const keys: string[] = [];
+
+		for (let i = 0; i < localStorage.length; i++) {
+			const k = localStorage.key(i);
+
+			if (k !== null) keys.push(k);
+		}
+
+		return keys;
+	} catch {
+		return [];
+	}
+}
+
+function newestPeakAt(p: PeaksMemory): number | null {
+	const t = [...Object.values(p.decodeNoCopy), ...Object.values(p.prefill)].map((e) => e.t);
+
+	return t.length > 0 ? Math.max(...t) : null;
+}
+
+/**
+ * The sidebar card's bar (owner, 2026-12-02: the NVFP4 file under qwen/qwen3.8-27b left it empty): while the file
+ * an id serves now has no peaks, the card measures against the peaks of the file the id served before, the one
+ * with the newest peak, until the status page records the new file's own. The status page keeps each file's data
+ * apart as before. Null when no other file of the id has peaks, or the id's file is not known yet.
+ */
+export function loadEarlierFilePeaks(modelId: string): PeaksMemory | null {
+	const ident = identities.get(modelId);
+
+	if (ident === undefined || ident === LEGACY) return null;
+
+	const prefix = `${STORAGE_PREFIX}:model:${modelId}`;
+
+	let best: PeaksMemory | null = null;
+	let bestAt = -Infinity;
+
+	for (const key of storedKeys()) {
+		if (!key.startsWith(prefix)) continue;
+
+		const m = /^(?:@([0-9a-f]{8}))?:peaks$/.exec(key.slice(prefix.length));
+
+		if (!m || (m[1] ?? LEGACY) === ident) continue;
+
+		const p = parsePeaks(readJson<PeaksMemory>(key));
+		const at = newestPeakAt(p);
+
+		if (at !== null && at > bestAt) {
+			best = p;
+			bestAt = at;
+		}
+	}
+
+	return best;
+}
+
+function parsePeaks(v: PeaksMemory | null): PeaksMemory {
 	if (!isObject(v)) return emptyPeaks();
 
 	return {

@@ -10,6 +10,8 @@
 	 * 2026-11-11 (owner): on a desktop the card is the last item of the sidebar's footer group (inGroup:
 	 * its corners concentric with the group's), the Status page's gauge in front of its title, and the
 	 * GitHub link sits under the group (github / card pick the parts).
+	 * 2026-12-02 (owner): a new model file under the same id has no peaks of its own yet; the bar uses the
+	 * earlier file's peaks until the status page records the new ones (loadEarlierFilePeaks).
 	 */
 	import '$lib/rdna/rdna.css';
 	import { Gauge } from '@lucide/svelte';
@@ -23,7 +25,7 @@
 	import { fmtRate } from '$lib/rdna/format';
 	import { LiveRates, type SlotLive } from '$lib/rdna/live';
 	import { modelNaming, modelPathOf } from '$lib/rdna/model-info';
-	import { loadPeaks, noteModelFile } from '$lib/rdna/storage';
+	import { loadEarlierFilePeaks, loadPeaks, noteModelFile } from '$lib/rdna/storage';
 	import type { PeakMap, RdnaSlot } from '$lib/rdna/types';
 	import { modelsStore, serverStore } from '$lib/stores';
 	import { onDestroy, onMount } from 'svelte';
@@ -121,8 +123,19 @@
 
 				const stored = loadPeaks(id);
 
+				let decode = peakOf(stored.decodeNoCopy);
+				let prefill = peakOf(stored.prefill);
+
+				// a new file under the id: the earlier file's peaks until the status page records its own
+				if (decode === null || prefill === null) {
+					const earlier = loadEarlierFilePeaks(id);
+
+					decode ??= earlier ? peakOf(earlier.decodeNoCopy) : null;
+					prefill ??= earlier ? peakOf(earlier.prefill) : null;
+				}
+
 				live = rates.update(res.data, t);
-				peaks = { decode: peakOf(stored.decodeNoCopy), prefill: peakOf(stored.prefill) };
+				peaks = { decode, prefill };
 
 				if (decodeNow !== null && peaks.decode && decodeNow > peaks.decode) {
 					glowUntil = t + RECORD_PULSE_MS;
