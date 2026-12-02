@@ -1856,8 +1856,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 GGML_ASSERT(cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && !cur->src[4]);
             }
             cur->src[5] = indices;
-            cur->src[6] = packed_keys;
-            cur->src[7] = packed_values;
+            // [TAG_QSA_CAPS] src[8] / src[9]: src[6] / src[7] are FLASH_ATTN_EXT's indexed bias (upstream #33178)
+            cur->src[8] = packed_keys;
+            cur->src[9] = packed_values;
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(indices->ne[0]));
             ggml_prec_set_acc(cur, GGML_PREC_F32);
             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});

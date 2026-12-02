@@ -9,7 +9,7 @@
 // [TAG_QSA_CAPS] the QSA kernels a device has for one attention shape (head size, query heads per KV head, K/V types)
 enum : uint32_t {
     GGML_CUDA_QSA_DECODE = 1u << 0,   // 1..8 queries per op, reads the mask too (qsa-decode.cuh)
-    GGML_CUDA_QSA_PROMPT = 1u << 1,   // 128+ queries, mask optional; f16 reads the packed layouts in src[6]/src[7] (qsa.cu)
+    GGML_CUDA_QSA_PROMPT = 1u << 1,   // 128+ queries, mask optional; f16 reads the packed layouts in src[8]/src[9] (qsa.cu)
 };
 uint32_t ggml_cuda_qsa_caps(int cc, int64_t head_size, int64_t gqa, ggml_type type_k, ggml_type type_v);
 

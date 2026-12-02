@@ -9194,6 +9194,52 @@ struct test_mul_mat_vec_fusion : public test_case {
     }
 };
 
+// ROCmFPX [TAG_REL_TABLE_SUB] mul_mat of a small-K F32 matrix minus one value per src1 row, the CUDA backend's fusion
+// (Inkling 2's relative-bias table [16, 1025] times r [16, n_head, n_tokens] minus the sink logit [n_head, n_tokens])
+struct test_mul_mat_smallk_sub : public test_case {
+    const int64_t k;
+    const int64_t n;
+    const int64_t h;
+    const int64_t t;
+    const bool    with_reshape;
+
+    std::string vars() override {
+        return VARS_TO_STR5(k, n, h, t, with_reshape);
+    }
+
+    std::string op_desc(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return "MUL_MAT_SUB";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    uint64_t op_flops(ggml_tensor * tensor) override {
+        GGML_UNUSED(tensor);
+        return 2*k*n*h*t;
+    }
+
+    test_mul_mat_smallk_sub(int64_t k = 16, int64_t n = 1025, int64_t h = 24, int64_t t = 7, bool with_reshape = true)
+        : k(k), n(n), h(h), t(t), with_reshape(with_reshape) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * y = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, h, t);
+        ggml_set_name(y, "y");
+        ggml_tensor * sv = with_reshape ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h, t) : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, h, t);
+        ggml_set_name(sv, "s");
+        ggml_tensor * mm  = ggml_mul_mat(ctx, x, y);
+        ggml_tensor * out = ggml_sub(ctx, mm, with_reshape ? ggml_reshape_3d(ctx, sv, 1, h, t) : sv);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SUM
 struct test_sum : public test_case {
     const ggml_type type;
@@ -10003,9 +10049,9 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
 // [TAG_QSA_CAPS] QSA flash attention as qwen4exp build_attn_qsa builds it: the lightning indexer's selected cells of every
 // query in src[5] (I32 [ns, n_q], -1 = none), K/V as views of a cache laid out [256, n_head_kv, n_kv] (permuted to
 // [256, n_kv, n_head_kv]), q permuted from [256, n_head, n_q], and for an f16 prompt the packed key/value layouts in
-// src[6]/src[7] (src/models/pack.inc); q8_0 / q4_0 caches are read in place. The CPU reference ignores src[5..7] and
-// attends through the mask, so the mask is -inf outside the selection, with a small bias on the selected cells that the
-// kernels add as well. A kernel that ignores src[5] gives the same result through that mask, so a kernel trace has to
+// src[8]/src[9] (src/models/pack.inc; src[6]/src[7] are the indexed bias); q8_0 / q4_0 caches are read in place. The
+// CPU reference ignores src[5], src[8] and src[9] and attends through the mask, so the mask is -inf outside the
+// selection, with a small bias on the selected cells that the kernels add as well. A kernel that ignores src[5] gives the same result through that mask, so a kernel trace has to
 // show that the qsa kernels ran (qsa_decode_wmma_partial / qsa3_attn_kernel).
 // maskless: the prompt kernel without a mask, as production runs it; then every query selects every cell (in order,
 // shuffled, reversed, with a duplicate, an out-of-range entry and -1 padding), which makes dense attention the reference.
@@ -10074,8 +10120,8 @@ struct test_flash_attn_ext_qsa : public test_case {
             ggml_tensor * vc = ggml_cont(ctx, v);
             ggml_tensor * pv = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, vc, D, 4, kv/4*n_head_kv), 1, 0, 2, 3));
             ggml_set_name(pv, "qsa_packed_values");
-            out->src[6] = pk;
-            out->src[7] = pv;
+            out->src[8] = pk;
+            out->src[9] = pv;
         }
         ggml_flash_attn_ext_set_n_kv_max(out, (int32_t) ns());
         ggml_prec_set_acc(out, GGML_PREC_F32);
@@ -10185,6 +10231,117 @@ struct test_flash_attn_ext_qsa : public test_case {
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size()*sizeof(ggml_fp16_t));
         }
         ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), ids.data(), 0, ids.size()*sizeof(int32_t));
+    }
+};
+
+// GGML_OP_FLASH_ATTN_EXT with an indexed bias (upstream #32740's test without kv_rows): mask[key, query] +=
+// table[indices[key, query], head, query]. far: that share of the keys gets the last bin (Inkling's far / padding cells).
+// window < 0: a random mask (every 11th cell -inf) and random bins; window >= 0: the mask and the bins of a prompt
+// ubatch, the queries are the last nb of the kv positions, causal, keys window or more back masked if window > 0, the
+// bin is the distance (the last bin from n_bins - 1 on): fully masked KV tiles and row starts as in a real prompt.
+struct test_flash_attn_ext_indexed_bias : public test_case {
+    const int64_t hs;
+    const int64_t nh;       // K/V heads
+    const int64_t gqa;
+    const int64_t kv;       // mask columns
+    const int64_t nb;       // queries per stream
+    const int64_t n_stream;
+    const int64_t n_bins;
+    const bool sinks;
+    const ggml_type type_KV;
+    const int far;          // percent
+    const int window;
+
+    std::string vars() override {
+        return VARS_TO_STR11(hs, nh, gqa, kv, nb, n_stream, n_bins, sinks, type_KV, far, window);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * 2 * hs * nb * kv * nh * gqa * n_stream;
+    }
+
+    test_flash_attn_ext_indexed_bias(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
+                                     int64_t n_bins = 17, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16, int far = 0, int window = -1)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), sinks(sinks), type_KV(type_KV), far(far),
+          window(window) {
+        GGML_ASSERT(window < 0 || kv >= nb);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, n_stream);
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb*n_stream);
+        ggml_set_name(table, "table");
+
+        ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_set_name(indices, "indices");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        if (sinks) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+            ggml_set_name(s, "s");
+            ggml_flash_attn_ext_add_sinks(out, s);
+        }
+        ggml_flash_attn_ext_set_bias(out, table, indices);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x1B1A);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                std::vector<float> f(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    for (int64_t j = 0; j < nb; ++j) {
+                        for (int64_t i = 0; i < kv; ++i) {
+                            const int64_t d    = kv - nb + j - i; // distance of key i from query j
+                            const bool    drop = window < 0 ? (i + 3*j + 5*s) % 11 == 0 : d < 0 || (window > 0 && d >= window);
+                            f[(s*nb + j)*kv + i] = drop ? -INFINITY : window < 0 ? dis(gen) : 0.0f;
+                        }
+                    }
+                }
+                std::vector<ggml_fp16_t> h(f.size());
+                ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "indices") == 0) {
+                std::vector<int32_t> idx(ggml_nelements(t));
+                std::uniform_int_distribution<int32_t> dis(0, n_bins - 1);
+                std::uniform_int_distribution<int32_t> pct(0, 99);
+                for (int64_t r = 0; r < nb*n_stream; ++r) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        const int64_t d = kv - nb + r % nb - i;
+                        idx[r*kv + i] = window >= 0 ? (int32_t) (d < 0 ? n_bins - 1 : std::min<int64_t>(d, n_bins - 1)) :
+                                        pct(gen) < far ? n_bins - 1 : dis(gen);
+                    }
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "table") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
     }
 };
 
@@ -13698,6 +13855,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // ROCmFPX [TAG_MOE_WMMA] the f16 WMMA expert GEMM (RDNA3 / RDNA3.5, NVFP4, 256+ tokens): Inkling 2 Mini's gate_up
+    // (one input per token) and down (one per expert slot), ragged experts for both tile heights (32 rows up to 48
+    // per expert, 64 above), and activations past the f16 range (the per-row power-of-two scale)
+    for (int n : { 256, 512, 777 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, true,  2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 32, 4, false, 256,  300, 256));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 16, 4, true,  384,  300, 512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32,  8, 2, false, 384, 1100, 512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 16, 4, false, 256,  300, 256, 1e5f));
+
     // multiple blocks per row: exercises the block-stride loop and the
     // per-expert base offset, which k == 256 alone leaves untested
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
@@ -14554,6 +14723,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
+    // [TAG_FA_BIAS_INDEXED] flash attention with an indexed bias (Inkling 2 relative-position bias), upstream #32740's
+    // cases without kv_rows plus Inkling's prompt shape (8 K/V heads x GQA 3, 1025 bins, a third far keys)
+    for (int64_t nb : {1, 7, 65}) {
+        for (int64_t n_stream : {1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, n_stream, 17));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias( 64, 2, 3, 768,   7, 2,   17, false));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 512,  65, 1, 1025));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 2, 768,  33, 1,   17));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 6, 768,  33, 1,   17));
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768,   1, 1,   17, true, type));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768,   7, 2,   17, true, type));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1536, 512, 1, 1025, true, type, 33));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1536, 37, 1, 1025, true, type, 33));
+        // Inkling's prompt ubatches: SWA layers, full layers at the start and at depth, a 2048-token ubatch
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3,  512,  512, 1, 1025, true, type, 0,    0));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1536,  512, 1, 1025, true, type, 0, 1024));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 4096,  512, 1, 1025, true, type, 0,    0));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 2048, 2048, 1, 1025, true, type, 0,    0));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 2048, 2048, 1, 1025, true, type, 0, 1024));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3,  777,  300, 2, 1025, true, type, 0,  256));
+    }
+
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -14786,6 +14980,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     }
                 }
             }
+        }
+    }
+
+    // [TAG_REL_TABLE_SUB] the fused small-K product minus a value per row: Inkling's shapes (decode, a few tokens, a
+    // prompt), without the RESHAPE, K 32, and K 8 (not taken: the unfused ops)
+    for (int64_t t : { 1, 7, 512 }) {
+        test_cases.emplace_back(new test_mul_mat_smallk_sub(16, 1025, 24, t, true));
+    }
+    test_cases.emplace_back(new test_mul_mat_smallk_sub(16, 1025, 24, 33, false));
+    test_cases.emplace_back(new test_mul_mat_smallk_sub(32, 300, 4, 33, true));
+    test_cases.emplace_back(new test_mul_mat_smallk_sub(8, 300, 4, 33, true));
+
+    // [TAG_MOE_WMMA_SCALE] the per-expert scale in the epilogue of the WMMA grouped GEMM (prompt batches of NVFP4
+    // experts on RDNA3, the unfused ops elsewhere): a broadcast and a per-expert activation, with and without the gate
+    for (bool b : { false, true }) {
+        for (bool with_gate : { false, true }) {
+            test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 512, 128, 256,
+                true, 128, 8, b, false, with_gate, true, {1, 1}));
         }
     }
 
@@ -15049,6 +15261,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // ROCmFPX [TAG_REL_TABLE_SUB] Inkling 2's relative-bias table at 512 and 2048 tokens (GGML_CUDA_DISABLE_FUSION=1: the
+    // GEMM and the SUB)
+    for (int64_t t : { 512, 2048 }) {
+        test_cases.emplace_back(new test_mul_mat_smallk_sub(16, 1025, 24, t, true));
+    }
 
     // ROCmFPX: the prefill GEMM shapes of Qwen3.8-27B (embedding 5120, ffn 17408, attention/GDN projections 6144)
     // at ubatches of 256, 512 and the production 1024, for the fork's FP4/FP6 weight types against vanilla Q4_0.
@@ -15742,6 +15960,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
+    // [TAG_FA_BIAS_INDEXED] Inkling's prompt attention: SWA layers (1536 cells) and full layers at depth, ub 512
+    for (int kv : { 1536, 4096, 16384, 65536, }) {
+        for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, 512, 1, 1025, true, type, 33));
+        }
+    }
+    // the same attention without the bias: one mask for all heads (the kernel's ceiling), a mask per head (the bias
+    // folded into a dense mask, as without the indexed bias)
+    for (int kv : { 1536, 4096, 16384, }) {
+        for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q4_0}) {
+            for (int64_t mask_heads : { 1, 24, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 512, true, true, 0, 0, GGML_PREC_F32,
+                        type, type, {0, 1, 2, 3}, true, false, 0, 0, mask_heads));
+            }
+        }
+    }
+
     for (int kv : { 4096, 8192, 16384,32768, 65536, }) {
         for (int hs : { 64, 128, 256, 512, 576, }) {
             const int  hsv    = hs == 576 ? 512 : hs;
@@ -15977,7 +16212,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             if (t == GGML_TYPE_IQ4_XS && k % 256 != 0) {
                 continue;
             }
-            for (int64_t n : { 1, 5, 768 }) {
+            for (int64_t n : { 1, 5, 512, 768, 2048 }) {
                 test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 8, k == 2304, 2304, n, k));
             }
         }

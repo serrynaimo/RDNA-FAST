@@ -219,7 +219,7 @@ struct qsa3_layout {
 
 // One workgroup per (group of G queries, KV head): 48 rows (G queries x GQA heads) = 3 WMMA tiles, 8 waves, wave w owns
 // dims [32w, 32w+32) of the 256 (for a quantized cache that is block w of the row). The union blocks of the group come 4
-// per chunk (16 keys). f16 K/V come from the packed layouts (src[6], src[7]); q8_0 / q4_0 are read from the cache rows:
+// per chunk (16 keys). f16 K/V come from the packed layouts (src[8], src[9]); q8_0 / q4_0 are read from the cache rows:
 // K as raw blocks one chunk ahead (dequantized at use, so the prefetch still overlaps the softmax), V through the wave's
 // LDS stage (qsa-kv.cuh), stored before the first barrier and gathered after the second.
 template <int G, int GQA, ggml_type T>
@@ -502,8 +502,9 @@ uint32_t ggml_cuda_qsa_caps(const int cc, const int64_t head_size, const int64_t
 
 bool ggml_cuda_flash_attn_ext_qsa_supported(const int device, const ggml_tensor * dst) {
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * ids = dst->src[5];
-    const auto * packed = dst->src[6], * pv = dst->src[7];
-    if (!q || !k || !v || !ids || dst->src[4] || k->ne[2] < 1 || q->ne[2] % k->ne[2] ||
+    const auto * packed = dst->src[8], * pv = dst->src[9];
+    // src[6] / src[7] are the indexed bias (ggml_flash_attn_ext_set_bias), which QSA does not apply
+    if (!q || !k || !v || !ids || dst->src[4] || dst->src[6] || dst->src[7] || k->ne[2] < 1 || q->ne[2] % k->ne[2] ||
         !(ggml_cuda_qsa_caps(ggml_cuda_info().devices[device].cc, k->ne[0], q->ne[2]/k->ne[2], k->type, v->type) & GGML_CUDA_QSA_PROMPT)) {
         return false;
     }
@@ -536,7 +537,7 @@ bool ggml_cuda_flash_attn_ext_qsa_supported(const int device, const ggml_tensor 
 template <int G, int GQA, ggml_type T>
 static void qsa3_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * ids = dst->src[5];
-    const auto * pk = dst->src[6], * pv = dst->src[7];
+    const auto * pk = dst->src[8], * pv = dst->src[9];
     float scale; memcpy(&scale, dst->op_params, 4);
     const int n_q = (int) q->ne[1], ns = (int) ids->ne[0], nk = (int) k->ne[1];
     const int ngroups = (n_q + G - 1) / G;

@@ -3294,6 +3294,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
+        // [TAG_FA_BIAS_INDEXED] build_attn_rel_table checked that the device takes it
+        if (fa_bias_next) {
+            ggml_flash_attn_ext_set_bias(cur, fa_bias_next, fa_bias_idxs_next);
+            fa_bias_next      = nullptr;
+            fa_bias_idxs_next = nullptr;
+        }
+
         if (v_mla) {
 #if 0
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
@@ -4762,6 +4769,41 @@ ggml_tensor * llm_graph_context::build_attn_rel_table(
     const int64_t n_head   = q_cur->ne[1];
     const int64_t n_kv     = rel_pos->ne[0];
     const int64_t n_stream = base->ne[3];
+
+    // [TAG_FA_BIAS_INDEXED] the flash attention adds table[rel_pos[cell, query], head, query] itself (upstream #33053's
+    // graph, #33193's mma kernel) if the device holding this layer's cache takes the op: a probe of the op that
+    // build_attn_mha makes (the same views; the probe is never part of the graph)
+    if (cparams.flash_attn && base->type == GGML_TYPE_F16 && ggml_is_contiguous(base) && ggml_is_contiguous(table) &&
+            ggml_is_contiguous(rel_pos) && table->ne[2] == n_tokens && rel_pos->ne[1] == n_tokens) {
+        const auto * mctx_iswa = inp_attn->mctx;
+        const auto * mctx_cur  = is_swa ? mctx_iswa->get_swa() : mctx_iswa->get_base();
+
+        ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+        ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+        const ggml_tensor * k_src = k->view_src ? k->view_src : k;
+        ggml_backend_dev_t  dev   = k_src->buffer ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k_src->buffer)) : nullptr;
+
+        // the cache views are [head_dim, n_head_kv, n_kv, n_stream] (build_attn_mha permutes them)
+        if (dev && v->nb[1] <= v->nb[2] && k->ne[2] == n_kv && k->ne[3] == n_stream) {
+            ggml_tensor * q = ggml_view_4d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], q_cur->ne[2]/n_stream, n_stream,
+                    q_cur->nb[1], q_cur->nb[2], q_cur->nb[2]*(q_cur->ne[2]/n_stream), 0);
+            ggml_tensor * probe = ggml_flash_attn_ext(ctx0, ggml_permute(ctx0, q, 0, 2, 1, 3), ggml_permute(ctx0, k, 0, 2, 1, 3),
+                    ggml_permute(ctx0, v, 0, 2, 1, 3), base, kq_scale, hparams.f_max_alibi_bias,
+                    hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            ggml_flash_attn_ext_add_sinks(probe, sinks);
+            ggml_prec_set_acc(probe, GGML_PREC_F32);
+            ggml_flash_attn_ext_set_bias(probe, table, rel_pos);
+
+            if (ggml_backend_dev_supports_op(dev, probe)) {
+                fa_bias_next      = table;
+                fa_bias_idxs_next = rel_pos;
+                ggml_tensor * cur = build_attn(inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, sinks, nullptr, kq_scale, il, base);
+                GGML_ASSERT(!fa_bias_next && "the indexed bias was not taken by a flash attention");
+                return cur;
+            }
+        }
+    }
 
     const bool per_head = cparams.flash_attn && base->type == GGML_TYPE_F16 &&
         (size_t) n_kv * n_tokens * n_head * sizeof(float) > RDNA_REL_BIAS_DENSE_MAX;

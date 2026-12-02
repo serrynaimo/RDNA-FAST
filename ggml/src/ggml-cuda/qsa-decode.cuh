@@ -84,7 +84,7 @@ static __global__ __launch_bounds__(256) void qsa_decode_merge(
 // beyond), K and V of one type: f16, or q8_0 / q4_0 read in place (rows 4-byte aligned)
 bool ggml_cuda_flash_attn_ext_qsa_decode_supported(const int device, const ggml_tensor * dst) {
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * ids = dst->src[5];
-    if (!q || !k || !v || !ids || dst->src[4] || dst->src[6] || dst->src[7]) { return false; }
+    if (!q || !k || !v || !ids || dst->src[4] || dst->src[6] || dst->src[7] || dst->src[8] || dst->src[9]) { return false; }
     if (k->ne[2] < 1 || q->ne[2] % k->ne[2] ||
         !(ggml_cuda_qsa_caps(ggml_cuda_info().devices[device].cc, k->ne[0], q->ne[2]/k->ne[2], k->type, v->type) & GGML_CUDA_QSA_DECODE)) {
         return false;

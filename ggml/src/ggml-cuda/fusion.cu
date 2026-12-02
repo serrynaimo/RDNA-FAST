@@ -3,6 +3,8 @@
 #include "hc-mix.cuh"
 #include "idx-relu-sum.cuh"
 #include "mmb.cuh"
+#include "moe-wmma.cuh"
+#include "mm-smallk.cuh"
 #include "gdn-conv.cuh"
 #include "ple-conv.cuh"
 #include "norm-gated.cuh"
@@ -3103,6 +3105,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fusion_data.x_bias  = bias;
             fusion_data.x_scale = scale;
 
+            // ROCmFPX [TAG_MOE_WMMA_SCALE] prompt-sized experts on the WMMA grouped GEMM take the per-expert scale in their
+            // epilogue (the same choice as ggml_cuda_mul_mat_id: the few-row MMQ first)
+            if (op == GGML_OP_MUL_MAT_ID && !with_bias) {
+                const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+                if (!ggml_cuda_should_use_mmq_few(src0, src1, ids, cc) && ggml_cuda_moe_wmma_supported(src0, src1, ids, out_node, cc)) {
+                    ggml_cuda_mul_mat_id_moe_wmma(*cuda_ctx, src0, src1, ids, out_node, scale);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = n_ops;
+                    break;
+                }
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, out_node, &fusion_data);
                 fused_mul_mat_vec = true;
@@ -3130,6 +3144,32 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    // ROCmFPX [TAG_REL_TABLE_SUB] a small-K F32 product minus one value per row of src1 (Inkling's relative-bias table
+    // minus the per-query sink logit). The model computes the sink first, so the sink's RESHAPE sits between the two:
+    // that view of a tensor outside the subgraph cannot be part of it, the check covers the product and the SUB, and the
+    // RESHAPE (no work in this backend) is stepped over with them.
+    for (const bool with_reshape : { true, false }) {
+        if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || cgraph->nodes[i]->src[0]->type != GGML_TYPE_F32) {
+            break;
+        }
+        const int     n_ops  = with_reshape ? 3 : 2;
+        const int     idxs[] = { i, i + n_ops - 1 };
+        const ggml_op ops[]  = { GGML_OP_MUL_MAT, GGML_OP_SUB };
+        const int     outs[] = { i + n_ops - 1 };
+        if (i + n_ops > cgraph->n_nodes || (with_reshape && cgraph->nodes[i + 1]->op != GGML_OP_RESHAPE) ||
+                !ggml_can_fuse_subgraph_ext(cgraph, idxs, 2, ops, outs, 1)) {
+            continue;
+        }
+        ggml_tensor * mm  = cgraph->nodes[i];
+        ggml_tensor * sub = cgraph->nodes[i + n_ops - 1];
+        if (sub->src[0] != mm || (with_reshape && sub->src[1] != cgraph->nodes[i + 1])) {
+            continue;
+        }
+        if (ggml_cuda_mul_mat_f32_smallk_sub(*cuda_ctx, mm->src[0], mm->src[1], sub->src[1], sub)) {
+            return n_ops - 1;
+        }
     }
 
     // mul_mat + add

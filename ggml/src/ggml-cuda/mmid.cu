@@ -160,6 +160,102 @@ static __global__ void mm_ids_helper(
     expert_bounds[gridDim.x] = row_base;
 }
 
+#if defined(GGML_USE_HIP)
+// ROCmFPX [TAG_MM_IDS_PAR] the maps of mm_ids_helper (the rows of an expert in (token, slot) order), with every thread
+// of the block scanning: a thread counts one contiguous run of (token, slot) entries and a block scan gives its first
+// row. mm_ids_helper walks the tokens with one warp and waits on each load: 0.11 ms at 512 tokens (8 of 128 experts)
+// and 0.45 ms at 2048 on a 7900 XT, per MUL_MAT_ID.
+static constexpr int MM_IDS_PAR_THREADS = 512;
+static constexpr int MM_IDS_PAR_MIN     = 256; // (token, slot) entries; below this the warp walk is as fast
+
+static __global__ void __launch_bounds__(MM_IDS_PAR_THREADS) mm_ids_helper_par(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
+        const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int n_warps   = MM_IDS_PAR_THREADS/warp_size;
+    const int expert = blockIdx.x;
+    const int n      = n_tokens*n_expert_used;
+    const int per    = (n + MM_IDS_PAR_THREADS - 1)/MM_IDS_PAR_THREADS;
+    const int f0     = min((int) threadIdx.x*per, n);
+    const int f1     = min(f0 + per, n);
+    const int it0    = f0 / n_expert_used;
+    const int iex0   = f0 - it0*n_expert_used;
+
+    int lower = 0; // entries routed to a lower expert
+    int match = 0; // entries routed to this one
+    {
+        int it = it0, iex = iex0;
+#pragma unroll 4
+        for (int f = f0; f < f1; ++f) {
+            const int e = ids[it*si1 + iex];
+            lower += e < expert;
+            match += e == expert;
+            if (++iex == n_expert_used) {
+                iex = 0;
+                ++it;
+            }
+        }
+    }
+
+    __shared__ int s_lower[n_warps];
+    __shared__ int s_match[n_warps];
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    int incl = match;
+#pragma unroll
+    for (int offset = 1; offset < warp_size; offset <<= 1) {
+        const int tmp = ggml_cuda_shfl_up(incl, offset, warp_size);
+        if (lane >= offset) {
+            incl += tmp;
+        }
+    }
+    const int lower_warp = warp_reduce_sum<warp_size>(lower);
+    if (lane == warp_size - 1) {
+        s_match[warp] = incl;
+    }
+    if (lane == 0) {
+        s_lower[warp] = lower_warp;
+    }
+    __syncthreads();
+    int nex_prev = 0;
+    int before   = 0;
+    int total    = 0;
+#pragma unroll
+    for (int w = 0; w < n_warps; ++w) {
+        nex_prev += s_lower[w];
+        before   += w < warp ? s_match[w] : 0;
+        total    += s_match[w];
+    }
+
+    if (match > 0) {
+        int row = nex_prev + before + incl - match;
+        int it = it0, iex = iex0;
+        for (int f = f0; f < f1; ++f) {
+            if (ids[it*si1 + iex] == expert) {
+                ids_dst[row] = it*n_expert_used + iex;
+                if (write_inverse) {
+                    ids_src1[it*n_expert_used + iex] = row;
+                } else {
+                    ids_src1[row] = it*sis1 + iex % nchannels_y;
+                }
+                ++row;
+            }
+            if (++iex == n_expert_used) {
+                iex = 0;
+                ++it;
+            }
+        }
+    }
+
+    if (threadIdx.x == 0) {
+        expert_bounds[expert] = nex_prev;
+        if (expert == (int) gridDim.x - 1) {
+            expert_bounds[gridDim.x] = nex_prev + total;
+        }
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 template <int n_expert_used_template>
 static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
@@ -183,6 +279,13 @@ static void launch_mm_ids_helper(
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_bounds,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    if ((int64_t) n_tokens*n_expert_used >= MM_IDS_PAR_MIN) {
+        mm_ids_helper_par<<<n_experts, MM_IDS_PAR_THREADS, 0, stream>>>(ids, ids_src1, ids_dst, expert_bounds,
+            n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse);
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
     switch (n_expert_used) {
         case  2:
             launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);

@@ -46,6 +46,7 @@
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/wmma-gemm.cuh"
 #include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/moe-wmma.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/mmvdq.cuh"
@@ -2250,6 +2251,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return false;
     }
 
+    if (ggml_cuda_moe_wmma_supported(src0, src1, dst->src[2], dst, cc)) {
+        return false;
+    }
+
     if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
         return false;
     }
@@ -2302,6 +2307,12 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return;
+        }
+
+        // ROCmFPX [TAG_MOE_WMMA] prompt-sized expert products on RDNA3 / RDNA3.5 as an f16 WMMA grouped GEMM
+        if (ggml_cuda_moe_wmma_supported(src0, src1, ids, dst, cc)) {
+            ggml_cuda_mul_mat_id_moe_wmma(ctx, src0, src1, ids, dst);
             return;
         }
 

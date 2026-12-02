@@ -504,6 +504,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Rcur, "Rcur", il);
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        // [RDNA-FAST] [TAG_REL_TABLE_SUB] the sink before the table: the table's product and the SUB below then follow
+        // each other in the graph (with the sink's RESHAPE between them), which the CUDA backend fuses
+        ggml_build_forward_expand(gf, sinks);
 
         // project r on the bias table first, the distances pick from it: [n_extent + 1, n_head, n_tokens]
         // ([RDNA-FAST] the padded table is derived once after the load; vanilla pads the weight every pass)

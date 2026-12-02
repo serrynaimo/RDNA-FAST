@@ -1198,6 +1198,10 @@ struct llm_graph_context {
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
 
+    // [TAG_FA_BIAS_INDEXED] the indexed bias the next flash attention of build_attn_mha takes (build_attn_rel_table)
+    mutable ggml_tensor * fa_bias_next      = nullptr;
+    mutable ggml_tensor * fa_bias_idxs_next = nullptr;
+
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
@@ -1628,7 +1632,9 @@ struct llm_graph_context {
                     int   il) const;
 
     // [RDNA-FAST] the same attention from the bias table [n_extent + 1, n_head_q, n_tokens] (the per-query sink folded
-    // in), gathered by the query-to-cell distance. A bias that fits RDNA_REL_BIAS_DENSE_MAX as the dense
+    // in), gathered by the query-to-cell distance. [TAG_FA_BIAS_INDEXED] Where the device's flash attention takes the
+    // indexed bias (HIP mma kernel: prompt batches) it gets the table and the distances, the mask stays shared by the
+    // heads. Otherwise a bias that fits RDNA_REL_BIAS_DENSE_MAX as the dense
     // [n_kv, n_tokens, n_head_q] F32 tensor is built that way (vanilla's numbers: decode, the SWA layers, short contexts);
     // a bigger one (128k cells x 512 tokens x 24 heads = 6 GiB) goes one query head at a time, each head with its own
     // single-head mask on the plain flash attention path, so the compute buffer holds one head's bias

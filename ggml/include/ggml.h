@@ -2309,6 +2309,16 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
+    // Indexed bias (upstream #32740 / #33178): add bias[bias_idxs[key, query], head, query] to the mask, in F32.
+    // bias:      [n_bins, n_head, n_batch*ne3] F32, contiguous
+    // bias_idxs: [n_kv,   n_batch*ne3]         I32, contiguous, values in [0, n_bins)
+    // The mask must be F16, contiguous and shared by the heads (mask->ne[2] == 1). Queries of all streams are
+    // flattened in stream order. NULL, NULL removes the bias. Backends without support reject a biased op.
+    GGML_API void ggml_flash_attn_ext_set_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs);
+
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
             struct ggml_context * ctx,
