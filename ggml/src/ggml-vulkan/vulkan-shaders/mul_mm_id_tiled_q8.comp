@@ -52,8 +52,6 @@ layout (binding = 4) readonly buffer Meta { uint data_meta[]; };
 shared int a_sh[BM * NBLK * AW];
 shared int b_sh[BN * NBLK * AW];
 
-shared uint iq_grid[512];
-
 uint byte_at(uint off_bytes) {
     return (uint(data_a[off_bytes >> 1]) >> ((off_bytes & 1u) * 8u)) & 0xffu;
 }
@@ -81,7 +79,7 @@ void decode_store(Raw r, uint j, uint o) {
     const uint signs = r.sg0 | (r.sg1 << 16);
     [[unroll]] for (uint g = 0; g < 8; ++g) {
         const uint q = (qs[g >> 1] >> ((g & 1u) * 8u)) & 0xffu;
-        const uint grid = iq_grid[q | ((r.qh << (8u - g)) & 256u)];   // bytes 1..15
+        const uint grid = iq3s_grid[q | ((r.qh << (8u - g)) & 256u)];   // bytes 1..15
         const uint s = (signs >> (4u * g)) & 0xfu;
         // byte-wise negate where the sign bit is set: (v ^ 0xff) + 1, no carry since v >= 1
         const uint m = ((s & 1u) * 0xffu) | ((s & 2u) * 0x7f80u) | ((s & 4u) * 0x3fc000u) | ((s & 8u) * 0x1fe00000u);
@@ -94,7 +92,8 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint list = 2u * p.n_experts + 1u + p.n_routes;
 
-    for (uint i = tid; i < 512u; i += NUM_THREADS) iq_grid[i] = iq3s_grid_const[i];
+    // the IQ3_S grid from the device's grid table buffer (types.glsl iq_grid, upstream #32915) into shared memory
+    for (uint i = tid; i < 512u; i += NUM_THREADS) iq3s_grid[i] = iq_grid[IQ3S_GRID_OFFSET / 4 + i];
 
     if (gl_WorkGroupID.y >= data_meta[list]) {
         return;

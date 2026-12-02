@@ -1046,6 +1046,10 @@ struct llama_model {
     // the copy of the model file at path, if there is one
     bool expert_copy_of(const std::string & path, std::string & copy) const;
 
+    // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
+    // models override it to interpret legacy GGUF rope.scaling.* keys
+    virtual float get_yarn_attn_factor(const llama_cparams & cparams) const;
+
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
 
