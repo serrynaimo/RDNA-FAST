@@ -16218,6 +16218,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // [TAG_Q8_GROUP] Inkling 2 Mini's dense Q8_0 products at decode (one token, two slots: this path; an n-gram verify of 5: MMVQ): wq / gate 3072 x 2304,
+    // wk / wv 1024 x 2304, wo 2304 x 3072, r 384 x 2304, and the output head 201024 x 2304 (past the infinity cache)
+    for (int n : { 1, 2, 5 }) {
+        for (const auto & mk : std::vector<std::pair<int, int>>{ {3072, 2304}, {1024, 2304}, {2304, 3072}, {384, 2304}, {201024, 2304} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+
     return test_cases;
 }
 

@@ -1,3 +1,4 @@
+#include "mmv-q8-group.cuh"
 #include "fusion.cuh"
 
 #include "hc-mix.cuh"
@@ -2249,6 +2250,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             return n - 1;
         }
     }
+    // [TAG_INKLING_FUSIONS] the depth mix with its RMS_NORM: RMS_NORM, [views of it,] then the chain below, one kernel
+    if (node->op == GGML_OP_RMS_NORM) {
+        int j = i + 1;
+        while (j < cgraph->n_nodes && j <= i + 2 && (cgraph->nodes[j]->op == GGML_OP_RESHAPE || cgraph->nodes[j]->op == GGML_OP_VIEW) &&
+                cgraph->nodes[j]->view_src == node) {
+            j++;
+        }
+        if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CONCAT) {
+            const int n_fused = ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, j,
+                [](const ggml_cgraph * g, int idx, int cnt, const int * outs, int n_outs) {
+                    return ggml_cuda_check_fusion_memory_ranges(g, idx, cnt, outs, n_outs);
+                }, i);
+            if (n_fused > 0) {
+                return n_fused;
+            }
+        }
+    }
     // (unslothai/llama.cpp #414, MIT) the depth mix after an RMS_NORM: CONCAT, CONCAT, [REPEAT,] MUL_MAT, SOFT_MAX, [MUL_MAT]
     if (node->op == GGML_OP_CONCAT) {
         const int n_fused = ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i,
@@ -3300,6 +3318,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
     }
+    }
+
+    // ROCmFPX [TAG_Q8_GROUP] after every other fusion (a product with a fused GLU or bias keeps that): a run of small
+    // Q8_0 products, put next to each other by graph_optimize, in one launch
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int n_fused = ggml_cuda_try_q8_group(*cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused;
+        }
     }
 
     return 0;

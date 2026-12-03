@@ -13,6 +13,9 @@
 // Only taken where the separate ops would run exactly those kernels (MMVF for both products, one warp per softmax row).
 // Intermediates with uses outside the chain are written as well.
 // Returns the number of nodes after node i (the first CONCAT) taken by the fused kernel, 0 if the nodes at i do not form one.
+// i_rms >= 0 ([TAG_INKLING_FUSIONS]): the chain's RMS_NORM is node i_rms (only views of it in between) and runs inside the
+// kernel with the same rounding; the count is then from i_rms.
 // memory_ok(cgraph, i, count, outs, n_outs): the outputs of nodes [i, i + count) overlap no input of the chain
 typedef bool (*depth_mix_memory_check_t)(const ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes, int out_count);
-int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, depth_mix_memory_check_t memory_ok);
+int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, depth_mix_memory_check_t memory_ok,
+    int i_rms = -1);

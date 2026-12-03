@@ -49,6 +49,7 @@
 #include "ggml-cuda/moe-wmma.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/mmv-q8-group.cuh" // ROCmFPX [TAG_Q8_GROUP]
 #include "ggml-cuda/mmvdq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 // the 5-argument form lives in this backend's own moe-weighted-reduction.cu (shared-expert merge folded in)
@@ -2195,6 +2196,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
         return;
     }
+    // ROCmFPX [TAG_Q8_GROUP] Q8_0 products of 1-2 columns on the F32 activations (RDNA3.0)
+    if (ggml_cuda_mul_mat_q8_f32_supported(cc, src0, src1, dst)) {
+        ggml_cuda_mul_mat_q8_f32(ctx, src0, src1, dst);
+        return;
+    }
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
@@ -3303,6 +3309,43 @@ static void ggml_cuda_op_profile_ts_mark(ggml_backend_cuda_context * cuda_ctx) {
     ggml_cuda_op_profile_ts_kernel<<<1, 1, 0, cuda_ctx->stream()>>>(ts->d_ticks, (int) ts->keys.size());
 }
 
+// [TAG_GRAPH_SPAN] GGML_CUDA_GRAPH_SPAN=N: two device clock stamps per graph (before its first and after its last
+// kernel; captured graphs keep them), read back every N graphs: how long the GPU works on a graph and how long it is
+// idle until the next one starts, without the per-graph wait of TAG_OP_PROFILE_TS. A stamp takes its slot from a
+// device counter, so a replayed graph needs no new arguments.
+static constexpr uint32_t GGML_CUDA_GRAPH_SPAN_RING = 1u << 14;
+struct ggml_cuda_graph_span {
+    uint64_t *       d_ring = nullptr;
+    uint32_t *       d_ctr  = nullptr;
+    std::vector<int> nodes;           // node count of every graph since the last read, in launch order
+};
+static ggml_cuda_graph_span ggml_cuda_graph_span_state;
+
+static int ggml_cuda_graph_span_every() {
+    static const int every = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_SPAN");
+        return env ? std::min(atoi(env), (int) GGML_CUDA_GRAPH_SPAN_RING/2 - 1) : 0;
+    }();
+    return every;
+}
+
+static __global__ void ggml_cuda_graph_span_kernel(uint64_t * ring, uint32_t * ctr) {
+    const uint32_t i = atomicAdd(ctr, 1u);
+#if defined(GGML_USE_HIP)
+    ring[i & (GGML_CUDA_GRAPH_SPAN_RING - 1)] = wall_clock64();
+#else
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    ring[i & (GGML_CUDA_GRAPH_SPAN_RING - 1)] = t;
+#endif
+}
+
+static void ggml_cuda_graph_span_stamp(ggml_backend_cuda_context * cuda_ctx) {
+    if (ggml_cuda_graph_span_state.d_ring != nullptr) {
+        ggml_cuda_graph_span_kernel<<<1, 1, 0, cuda_ctx->stream()>>>(ggml_cuda_graph_span_state.d_ring, ggml_cuda_graph_span_state.d_ctr);
+    }
+}
+
 // device clock ticks per microsecond
 static double ggml_cuda_op_profile_ts_rate(const int device) {
 #if defined(GGML_USE_HIP)
@@ -3370,6 +3413,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 ggml_cuda_op_profile_ts_mark(cuda_ctx);
                 ggml_cuda_op_profile_ts_cur->keys.push_back("(clock kernel)");
             }
+            ggml_cuda_graph_span_stamp(cuda_ctx); // [TAG_GRAPH_SPAN] start
 
             if (stream_ctx.concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;
@@ -3557,6 +3601,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             if (ggml_cuda_op_profile_ts_cur) {
                 ggml_cuda_op_profile_ts_mark(cuda_ctx);
             }
+            ggml_cuda_graph_span_stamp(cuda_ctx); // [TAG_GRAPH_SPAN] end
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -3808,7 +3853,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_q8_mmq_cache_begin_graph(*cuda_ctx);
     ggml_cuda_mmvq_q8_cache_begin_graph(*cuda_ctx);
 
+    // [TAG_SCHED_PROFILE] host time of this call: before the evaluation, the evaluation (launches), after it
+    static const int host_prof_every = [] { const char * e = getenv("GGML_SCHED_PROFILE"); return e ? atoi(e) : 0; }();
+    const int64_t hp_t0 = host_prof_every > 0 ? ggml_time_us() : 0;
+
     ggml_cuda_set_device(cuda_ctx->device);
+
+    // [TAG_GRAPH_SPAN] the stamp buffers exist before any capture
+    if (ggml_cuda_graph_span_every() > 0 && ggml_cuda_graph_span_state.d_ring == nullptr) {
+        CUDA_CHECK(cudaMalloc((void **) &ggml_cuda_graph_span_state.d_ring, GGML_CUDA_GRAPH_SPAN_RING*sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc((void **) &ggml_cuda_graph_span_state.d_ctr, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(ggml_cuda_graph_span_state.d_ctr, 0, sizeof(uint32_t)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
 
     // [TAG_MMB_SHADOW_FITS] the BF16 weight shadows are made here, not in graph_optimize: the scheduler also optimizes
     // the reserve graph, before the compute buffers exist, so the free memory seen there is not what the graph will have
@@ -3898,7 +3955,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ggml_cuda_op_profile_begin(cgraph);
     }
 
+    const int64_t hp_t1 = host_prof_every > 0 ? ggml_time_us() : 0;
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    const int64_t hp_t2 = host_prof_every > 0 ? ggml_time_us() : 0;
 
     if (op_profile) {
         ggml_cuda_op_profile_end();
@@ -3918,6 +3977,63 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                 ggml_cuda_op_profile_add(op_ts->keys[k], (double) (int64_t) (ticks[k + 1] - ticks[k]) / per_us);
             }
             ggml_cuda_op_profile_end(ggml_cuda_op_profile_ts_every());
+        }
+    }
+
+    // [TAG_GRAPH_SPAN] every N graphs: one wait, then busy time per graph and idle time before the next graph of the
+    // same size (= the next token while generating), medians and means in ms
+    if (ggml_cuda_graph_span_state.d_ring != nullptr) {
+        ggml_cuda_graph_span & span = ggml_cuda_graph_span_state;
+        span.nodes.push_back(cgraph->n_nodes);
+        if ((int) span.nodes.size() >= ggml_cuda_graph_span_every()) {
+            uint32_t n_stamps = 0;
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            CUDA_CHECK(cudaMemcpy(&n_stamps, span.d_ctr, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            std::vector<uint64_t> ring(std::min(n_stamps, GGML_CUDA_GRAPH_SPAN_RING));
+            CUDA_CHECK(cudaMemcpy(ring.data(), span.d_ring, ring.size()*sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            // reset on the stream the stamps run on (a legacy-stream memset is not ordered with it)
+            CUDA_CHECK(cudaMemsetAsync(span.d_ctr, 0, sizeof(uint32_t), cuda_ctx->stream()));
+            const double per_ms = 1000.0*ggml_cuda_op_profile_ts_rate(cuda_ctx->device);
+            if (n_stamps == 2*span.nodes.size() && n_stamps <= GGML_CUDA_GRAPH_SPAN_RING) {
+                std::map<int, std::pair<std::vector<double>, std::vector<double>>> by_size; // nodes -> busy, idle
+                for (size_t k = 0; k < span.nodes.size(); ++k) {
+                    by_size[span.nodes[k]].first.push_back((double) (int64_t) (ring[2*k + 1] - ring[2*k])/per_ms);
+                    if (k + 1 < span.nodes.size() && span.nodes[k + 1] == span.nodes[k]) {
+                        by_size[span.nodes[k]].second.push_back((double) (int64_t) (ring[2*k + 2] - ring[2*k + 1])/per_ms);
+                    }
+                }
+                const auto med  = [](std::vector<double> v) { if (v.empty()) { return 0.0; } std::sort(v.begin(), v.end()); return v[v.size()/2]; };
+                const auto mean = [](const std::vector<double> & v) { double s = 0.0; for (double x : v) { s += x; } return v.empty() ? 0.0 : s/v.size(); };
+                for (const auto & [n_nodes, bi] : by_size) {
+                    GGML_LOG_WARN("graph span [%d nodes]: %zu graphs, busy median %.3f mean %.3f ms; idle before the next one median %.3f mean %.3f ms (%zu)\n",
+                            n_nodes, bi.first.size(), med(bi.first), mean(bi.first), med(bi.second), mean(bi.second), bi.second.size());
+                }
+            } else {
+                GGML_LOG_WARN("graph span: %u stamps for %zu graphs - skipped\n", n_stamps, span.nodes.size());
+            }
+            span.nodes.clear();
+        }
+    }
+
+    // [TAG_SCHED_PROFILE]
+    if (host_prof_every > 0) {
+        struct acc { int64_t n = 0, graphs = 0; double pre = 0, eval = 0, post = 0; };
+        static std::map<int, acc> by_size;
+        static int64_t calls = 0;
+        acc & a = by_size[cgraph->n_nodes];
+        a.n++;
+        a.graphs += use_cuda_graph ? 1 : 0;
+        a.pre  += (double) (hp_t1 - hp_t0);
+        a.eval += (double) (hp_t2 - hp_t1);
+        a.post += (double) (ggml_time_us() - hp_t2);
+        if (++calls % host_prof_every == 0) {
+            for (auto & [nodes, b] : by_size) {
+                if (b.n > 0) {
+                    GGML_LOG_WARN("cuda compute profile [%d nodes]: %lld calls (%lld as graphs); ms per call: before the evaluation %.3f, "
+                        "evaluation %.3f, after %.3f\n", nodes, (long long) b.n, (long long) b.graphs, b.pre/b.n/1e3, b.eval/b.n/1e3, b.post/b.n/1e3);
+                }
+                b = acc();
+            }
         }
     }
 
@@ -3984,6 +4100,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // the BF16-only marks assume the fused kernels run, so they must not be set when fusion is disabled
     if (!ggml_cuda_fusion_disabled()) {
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+        ggml_cuda_q8_group_reorder(ggml_cuda_info().devices[cuda_ctx->device].cc, cgraph, params); // [TAG_Q8_GROUP]
     }
 
 #ifdef USE_CUDA_GRAPH
@@ -5317,8 +5434,106 @@ static uint32_t ggml_backend_cuda_dev_qsa_caps(ggml_backend_dev_t dev, int64_t h
     return ggml_cuda_qsa_caps(ggml_cuda_info().devices[ctx->device].cc, head_size, gqa, type_k, type_v);
 }
 
+// ROCmFPX [TAG_STAGED_INPUTS] the scheduler's staged inputs in one launch: block row y copies range y, each block 16 KB
+// of it, reading the pinned host memory over the bus. The device address of that memory comes from the runtime: on
+// Windows (HIP) it is not the host address, and a kernel given the host address faults (learned from Makdok's
+// llama.cpp-inkling2-amd, MIT, which stages its inputs the same way)
+static constexpr int GGML_CUDA_UPLOAD_BATCH = 64;
+static constexpr int GGML_CUDA_UPLOAD_CHUNK = 16384;
+
+struct ggml_cuda_upload_batch {
+    void *       dst [GGML_CUDA_UPLOAD_BATCH];
+    const void * src [GGML_CUDA_UPLOAD_BATCH];
+    uint32_t     size[GGML_CUDA_UPLOAD_BATCH];
+};
+
+static __global__ void ggml_cuda_upload_n_kernel(const ggml_cuda_upload_batch b) {
+    const int      i    = blockIdx.y;
+    const uint32_t size = b.size[i];
+    const uint32_t off0 = blockIdx.x*GGML_CUDA_UPLOAD_CHUNK;
+    if (off0 >= size) {
+        return;
+    }
+    const uint32_t end = min(size, off0 + (uint32_t) GGML_CUDA_UPLOAD_CHUNK);
+    const char *   src = (const char *) b.src[i];
+    char *         dst = (char *) b.dst[i];
+    uint32_t       o   = off0;
+    if ((((uintptr_t) src | (uintptr_t) dst) & 15) == 0) {
+        const uint32_t end16 = off0 + ((end - off0) & ~15u);
+        for (o = off0 + 16*threadIdx.x; o < end16; o += 16*blockDim.x) {
+            *(uint4 *) (dst + o) = *(const uint4 *) (src + o);
+        }
+        o = end16;
+    }
+    for (uint32_t k = o + threadIdx.x; k < end; k += blockDim.x) {
+        dst[k] = src[k];
+    }
+}
+
+// mapped pinned memory regardless of GGML_CUDA_NO_PINNED (that switch keeps the large host buffers pageable; this is a
+// few MiB of staging)
+static void * ggml_backend_cuda_upload_alloc(ggml_backend_dev_t dev, size_t size) {
+    const auto * dctx = (const ggml_backend_cuda_device_context *) dev->context;
+    ggml_cuda_set_device(dctx->device);
+    void * ptr = nullptr;
+    if (cudaHostAlloc(&ptr, size, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return ptr;
+}
+
+static void ggml_backend_cuda_upload_free(ggml_backend_dev_t dev, void * ptr) {
+    GGML_UNUSED(dev);
+    if (ptr != nullptr) {
+        CUDA_CHECK(cudaFreeHost(ptr));
+    }
+}
+
+static bool ggml_backend_cuda_upload_n(ggml_backend_t backend, const void * stage_base, const ggml_backend_upload_desc * descs, int n) {
+    if (!ggml_backend_is_cuda(backend) || n <= 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+
+    // device address of the staging allocation (asked every time: a reallocated buffer can reuse the host address)
+    void * dbase_v = nullptr;
+    if (cudaHostGetDevicePointer(&dbase_v, const_cast<void *>(stage_base), 0) != cudaSuccess || dbase_v == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const char * dbase = (const char *) dbase_v;
+
+    for (int i0 = 0; i0 < n; i0 += GGML_CUDA_UPLOAD_BATCH) {
+        const int nb = std::min(n - i0, GGML_CUDA_UPLOAD_BATCH);
+        ggml_cuda_upload_batch b = {};
+        uint32_t max_size = 0;
+        for (int k = 0; k < nb; ++k) {
+            GGML_ASSERT(descs[i0 + k].size <= UINT32_MAX);
+            b.dst [k] = descs[i0 + k].dst;
+            b.src [k] = dbase + ((const char *) descs[i0 + k].src - (const char *) stage_base);
+            b.size[k] = (uint32_t) descs[i0 + k].size;
+            max_size  = std::max(max_size, b.size[k]);
+        }
+        const unsigned gx = (max_size + GGML_CUDA_UPLOAD_CHUNK - 1)/GGML_CUDA_UPLOAD_CHUNK;
+        ggml_cuda_upload_n_kernel<<<dim3(std::max(gx, 1u), (unsigned) nb, 1), 256, 0, cuda_ctx->stream()>>>(b);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_upload_n") == 0) { // ROCmFPX [TAG_STAGED_INPUTS]
+        return (void *) ggml_backend_cuda_upload_n;
+    }
+    if (strcmp(name, "ggml_backend_upload_alloc") == 0) {
+        return (void *) ggml_backend_cuda_upload_alloc;
+    }
+    if (strcmp(name, "ggml_backend_upload_free") == 0) {
+        return (void *) ggml_backend_cuda_upload_free;
+    }
     if (strcmp(name, "ggml_backend_dev_sparse_attn_maskless") == 0) {
         return (void *)ggml_backend_cuda_dev_sparse_attn_maskless;
     }

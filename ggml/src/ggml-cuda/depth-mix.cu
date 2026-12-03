@@ -16,6 +16,9 @@
 
 struct depth_mix_params {
     const float * normed; int64_t normed_s2;                // [ncols, 1, T], the RMS_NORM output (computed by its own kernel)
+    const float * x;      int64_t x_s2;                     // or the RMS_NORM input, normalized here (normed = nullptr)
+    float * normed_out;   int64_t normed_out_s2;            // the RMS_NORM output with uses outside the chain, if x
+    float eps;
     const float * prev;   int64_t prev_s1,   prev_s2;       // [ncols, n - 1, T]
     const float * prev_t; int64_t prev_t_s1, prev_t_s2;     // [n - 1, ncols, T]
     const float * q;      int64_t q_s1,      q_s2;          // [ncols, nq, T], q_s2 = 0 for a repeated query
@@ -46,8 +49,32 @@ static __global__ void __launch_bounds__(DEPTH_MIX_BLOCK, 1) depth_mix_f32(const
     const int     n     = p.n;
 
     ggml_cuda_pdl_sync();
-    for (int col = tid; col < ncols; col += DEPTH_MIX_BLOCK) {
-        normed[col] = p.normed[col + t*p.normed_s2];
+    if (p.x) {
+        // [TAG_INKLING_FUSIONS] the RMS_NORM of the newest row as rms_norm_f32<float, 1024, 1, true> computes it (the
+        // matcher takes this path for 512 < ncols/4 <= 1024 with aligned rows only): the same float4 loads, sum of squares,
+        // block reduction and scale, so normed holds the same bits as the separate op's output
+        static_assert(DEPTH_MIX_BLOCK == 1024, "the RMS_NORM reduction needs the block size of rms_norm_f32");
+        __shared__ float s_red[32];
+        const int ncols4 = ncols/4;
+        float4    xs     = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float     tmp    = 0.0f;
+        if (tid < ncols4) {
+            xs = ((const float4 *) (p.x + t*p.x_s2))[tid];
+            tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+        }
+        tmp = block_reduce<block_reduce_method::SUM, DEPTH_MIX_BLOCK>(tmp, s_red);
+        const float scale = rsqrtf(tmp / ncols + p.eps);
+        if (tid < ncols4) {
+            const float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+            ((float4 *) normed)[tid] = r;
+            if (p.normed_out && blockIdx.x == 0) {
+                ((float4 *) (p.normed_out + t*p.normed_out_s2))[tid] = r;
+            }
+        }
+    } else {
+        for (int col = tid; col < ncols; col += DEPTH_MIX_BLOCK) {
+            normed[col] = p.normed[col + t*p.normed_s2];
+        }
     }
     ggml_cuda_pdl_lc();
     __syncthreads();
@@ -278,7 +305,11 @@ static bool depth_mix_rows_ok(const ggml_tensor * t) {
     return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[3] == 1;
 }
 
-int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, depth_mix_memory_check_t memory_ok) {
+int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, depth_mix_memory_check_t memory_ok,
+        int i_rms) {
+    if (i_rms >= 0 && depth_mix_shadow()) {
+        return 0; // the shadow check compares the chain from its CONCAT on
+    }
     if (depth_mix_shadow()) {
         depth_mix_shadow_check(cgraph, i, ctx->stream());
     }
@@ -310,6 +341,27 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
     }
     const int64_t ncols = rms->ne[0];
     const int64_t T     = rms->ne[2];
+
+    // [TAG_INKLING_FUSIONS] i_rms >= 0: the RMS_NORM at i_rms runs inside the kernel, when the separate op would take its
+    // float4 kernel with 1024 threads and one float4 per thread (that reduction is the one the kernel repeats); only views
+    // of its output may sit between it and the chain. RX 7900 XT, Inkling 2 Mini NVFP4 (2026-12-03, window dec12): bit-identical
+    // answers and KLD, RMS_NORM launches per token 256 -> 165, one-token decode +1.4-1.6%
+    const ggml_tensor * x = nullptr;
+    if (i_rms >= 0) {
+        x = rms->src[0];
+        if (i_rms >= i || cgraph->nodes[i_rms] != rms || rms->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+                !ggml_are_same_shape(x, rms) || x->nb[0] != sizeof(float) || ncols % 4 != 0 || ncols/4 <= 512 || ncols/4 > 1024 ||
+                ((uintptr_t) rms->data) % 16 != 0 || !ggml_cuda_is_aligned(x, 16)) {
+            return 0;
+        }
+        for (int k = i_rms + 1; k < i; ++k) {
+            const ggml_tensor * v = cgraph->nodes[k];
+            if (!((v->op == GGML_OP_RESHAPE || v->op == GGML_OP_VIEW) && v->view_src == rms)) {
+                return 0;
+            }
+        }
+    }
+    const int i0 = i_rms >= 0 ? i_rms : i; // first node taken by the kernel
 
     ggml_tensor * cat_s = form_b ? first : nullptr;
     ggml_tensor * rep   = nullptr;
@@ -443,29 +495,35 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
     }
 
     // the nodes of the chain, and which of them are used outside it
-    const int count = end - i + 1;
+    const int count = end - i0 + 1;
+    if (count > 16) {
+        DEPTH_MIX_DECLINE("chain length");
+    }
     ggml_op ops[16];
     int     outs[16];
     int     n_outs = 0;
     for (int k = 0; k < count; ++k) {
-        const ggml_tensor * node = cgraph->nodes[i + k];
+        const ggml_tensor * node = cgraph->nodes[i0 + k];
         ops[k] = node->op;
         int uses = 0;
         for (int l = k + 1; l < count; ++l) {
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                uses += cgraph->nodes[i + l]->src[s] == node;
+                uses += cgraph->nodes[i0 + l]->src[s] == node;
             }
         }
-        if (k == count - 1 || uses != ggml_node_get_use_count(cgraph, i + k) || (node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
-            outs[n_outs++] = i + k;
+        if (k == count - 1 || uses != ggml_node_get_use_count(cgraph, i0 + k) || (node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            outs[n_outs++] = i0 + k;
         }
     }
     bool write_cat_s = false;
     bool write_cat_t = false;
     bool write_sm    = mm2 == nullptr;
+    bool write_rms   = false;
     for (int k = 0; k < n_outs; ++k) {
         const ggml_tensor * node = cgraph->nodes[outs[k]];
-        if (node == cat_s) {
+        if (x && (node == rms || node->view_src == rms)) {
+            write_rms = true; // the normed rows (or a view of them) are used after the chain
+        } else if (node == cat_s) {
             write_cat_s = true;
         } else if (node == cat_t) {
             write_cat_t = true;
@@ -477,20 +535,22 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
             DEPTH_MIX_DECLINE("intermediate used outside the chain");
         }
     }
-    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, outs, n_outs)) {
+    if (!ggml_can_fuse_subgraph(cgraph, i0, count, ops, outs, n_outs)) {
         DEPTH_MIX_DECLINE("subgraph");
     }
     // an output may reuse the memory of the RMS_NORM output, which the separate CONCATs have consumed by then;
     // every block loads its token's normed row before it writes, so one block per token is safe when only this token's
     // rows can overlap
     bool one_block = false;
-    if (!memory_ok(cgraph, i, count, outs, n_outs)) {
+    // with the RMS_NORM inside, its input is read in its place: the same rules apply to it
+    const ggml_tensor * row_src = x ? x : rms;
+    if (!memory_ok(cgraph, i0, count, outs, n_outs)) {
         auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
             const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
             const uintptr_t b0 = (uintptr_t) b->data, b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
             return a0 < b1 && b0 < a1;
         };
-        const ggml_tensor * srcs[4] = { prev, prev_t ? prev_t : prev, q, rms };
+        const ggml_tensor * srcs[4] = { prev, prev_t ? prev_t : prev, q, row_src };
         bool rms_overlap_ok = true;
         for (int k = 0; k < n_outs && rms_overlap_ok; ++k) {
             const ggml_tensor * o = cgraph->nodes[outs[k]];
@@ -499,7 +559,7 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
                     continue;
                 }
                 // a single token, or the mix output in the same per-token layout as the normed rows
-                rms_overlap_ok = src == rms && (T == 1 || (o == mm2 && nq == 1 && o->data == rms->data && o->nb[2] == rms->nb[2]));
+                rms_overlap_ok = src == row_src && (T == 1 || (o == mm2 && nq == 1 && o->data == row_src->data && o->nb[2] == row_src->nb[2]));
             }
         }
         if (!rms_overlap_ok) {
@@ -509,7 +569,15 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
     }
 
     depth_mix_params p = {};
-    p.normed = (const float *) rms->data;         p.normed_s2 = rms->nb[2] / sizeof(float);
+    if (x) {
+        p.x   = (const float *) x->data;          p.x_s2 = x->nb[2] / sizeof(float);
+        p.eps = ggml_get_op_params_f32(rms, 0);
+        if (write_rms) {
+            p.normed_out = (float *) rms->data;   p.normed_out_s2 = rms->nb[2] / sizeof(float);
+        }
+    } else {
+        p.normed = (const float *) rms->data;     p.normed_s2 = rms->nb[2] / sizeof(float);
+    }
     p.prev = (const float *) prev->data;          p.prev_s1 = prev->nb[1] / sizeof(float);     p.prev_s2 = prev->nb[2] / sizeof(float);
     if (prev_t) {
         p.prev_t = (const float *) prev_t->data;  p.prev_t_s1 = prev_t->nb[1] / sizeof(float); p.prev_t_s2 = prev_t->nb[2] / sizeof(float);
@@ -580,9 +648,9 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
     }
 
     if (depth_mix_debug()) {
-        fprintf(stderr, "%s: node %d (%s): fused %d nodes, ncols %d, n %d, nq %d, T %d, out %d, writes %d%d%d, mm block %d, blocks %d\n",
+        fprintf(stderr, "%s: node %d (%s): fused %d nodes, ncols %d, n %d, nq %d, T %d, out %d, writes %d%d%d, mm block %d, blocks %d, norm %d%d\n",
             __func__, i, cgraph->nodes[i]->name, count, (int) ncols, (int) n, (int) nq, (int) T, mm2 != nullptr,
-            write_cat_s, write_cat_t, write_sm, p.mm_block, nsplit);
+            write_cat_s, write_cat_t, write_sm, p.mm_block, nsplit, x != nullptr, write_rms);
     }
     return shadow ? 0 : count - 1;
 }
