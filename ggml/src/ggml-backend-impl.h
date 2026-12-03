@@ -264,6 +264,20 @@ extern "C" {
         void * context;
     };
 
+    // ROCmFPX [TAG_STAGED_INPUTS] optional backend functions for the scheduler's staged inputs (proc addresses
+    // "ggml_backend_upload_alloc", "ggml_backend_upload_free", "ggml_backend_upload_n"): a small pinned host allocation
+    // the device reads directly (made even where pinned host buffers are turned off: it is a few MiB), and one launch on
+    // the backend's stream, ordered with its graphs, that copies n ranges of such an allocation (starting at stage_base;
+    // the device may see it at another address) to device memory. upload_n false: nothing was launched.
+    struct ggml_backend_upload_desc {
+        void *       dst;
+        const void * src;
+        size_t       size;
+    };
+    typedef void * (*ggml_backend_upload_alloc_t)(ggml_backend_dev_t dev, size_t size);
+    typedef void   (*ggml_backend_upload_free_t) (ggml_backend_dev_t dev, void * ptr);
+    typedef bool   (*ggml_backend_upload_n_t)    (ggml_backend_t backend, const void * stage_base, const struct ggml_backend_upload_desc * descs, int n);
+
     // Add backend dynamic loading support to the backend
 
     // Initialize the backend
