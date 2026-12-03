@@ -292,6 +292,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     }
 
     switch (hparams.n_layer()) {
+        case 40: type = LLM_TYPE_35B_A3B; break; // Qwen4-35B-A3B (#33626)
         case 48: type = LLM_TYPE_A3B; break;
         case 64: type = LLM_TYPE_27B; break; // [TAG_QWEN4_DENSE] Qwen3.8-27B's depth, assumed for Qwen4-27B
         default: type = LLM_TYPE_UNKNOWN;
