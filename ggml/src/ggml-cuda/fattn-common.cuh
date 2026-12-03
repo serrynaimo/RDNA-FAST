@@ -19,6 +19,20 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+// Indexed bias of FLASH_ATTN_EXT (upstream #33063 / #33178): src[6] bias [n_bins, n_head, n_q] F32, src[7] bias_idxs
+// [n_kv, n_q] I32, the queries of all streams flattened. Only the mma kernel applies it (fattn.cu routes nothing else).
+struct fattn_bias_indexed {
+    const float   * bias;
+    const int32_t * bias_idxs;
+    int64_t n_bins;
+    int64_t n_keys;
+    int64_t query_stride;
+
+    __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride};
+    }
+};
+
 typedef void (* fattn_kernel_t)(
         const char * __restrict__ Q,
         const char * __restrict__ K,
@@ -40,7 +54,8 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int64_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int64_t nb32, const int64_t nb33,
+        const fattn_bias_indexed bias);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -1836,7 +1851,11 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(KQV);
+    const ggml_tensor * bias      = bias_indexed ? KQV->src[6] : nullptr;
+    const ggml_tensor * bias_idxs = bias_indexed ? KQV->src[7] : nullptr;
+    // upstream #33063: no mask scan with the indexed bias
+    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -2011,7 +2030,12 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        fattn_bias_indexed{bias_indexed ? (const float   *) bias->data      : nullptr,
+                           bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+                           bias_indexed ? bias->ne[0]                       : 0,
+                           bias_indexed ? bias_idxs->ne[0]                  : 0,
+                           bias_indexed ? bias->ne[0]*bias->ne[1]           : 0}
     );
     CUDA_CHECK(cudaGetLastError());
 
