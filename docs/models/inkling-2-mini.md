@@ -39,17 +39,17 @@ Sampling comes from the model file (Thinking Machines' defaults), so there is no
 
 ## Speed
 
-RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 3 December 2026 (v1.1.0).
+RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 3 December 2026 (main after v1.1.0).
 
 | | |
 | --- | ---: |
-| 3.9k-token prompt | 2,232 t/s |
-| 15.5k-token prompt | 2,147 t/s |
-| 100k-token prompt | 1,421 t/s |
-| Answers | 79.6 t/s |
-| Answers after a 15.5k-token prompt | 73.6 t/s |
+| 3.9k-token prompt | 2,236 t/s |
+| 15.5k-token prompt | 2,153 t/s |
+| 100k-token prompt | 1,422 t/s |
+| Answers | 82.6 t/s |
+| Answers after a 15.5k-token prompt | 77.2 t/s |
 | Answers that copy from the context | 187 t/s |
-| Two requests at once | 119 t/s together |
+| Two requests at once | 121 t/s together |
 | VRAM after the 100k prompt | 19.6 GB, nothing spilled to shared memory |
 
 ## What we learned
@@ -75,6 +75,10 @@ RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 3 December 2026 
   them with the 32-bit activations as they are instead of rounding those to 8 bits first, and the products that read
   the same input run as one launch (after Makdok's llama.cpp-inkling2-amd, MIT): answers 72 to 79 t/s, and closer to
   the Q8_0 reference (KL divergence 0.0054 against 0.0062 at one token per batch).
+- **The rotated cache in fewer kernels.** With a quantized cache Inkling rotates Q, K and V by a Hadamard transform
+  before the cache and rotates the attention output back. RDNA-FAST runs each norm, rotation and cache store as one
+  kernel, the rotation back together with its sigmoid gate, and the one-token attention adds the distance bias itself:
+  answers 79.6 to 82.6 t/s, after a 15.5k-token prompt 73.6 to 77.2, with the same results as the separate kernels.
 - **NVFP4 keeps the experts as released.** Thinking Machines ship the experts of layers 0-19 in NVFP4 (4-bit values
   with a scale for every 16) and those of layers 20-23 in MXFP8. ggml-org's NVFP4 GGUF keeps the NVFP4 experts as they
   are and stores the rest at Q8_0; their IQ4_NL rounds the same experts a second time. Against a Q8_0, at the same
@@ -91,7 +95,7 @@ RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 3 December 2026 
   against 0.0113) and ran prompts 15-16% faster than the NVFP4 until the NVFP4 experts got the matrix-core kernel
   above. We serve the NVFP4.
 - **N-gram drafting.** The GGUF has no draft head. `--spec-type ngram-map-k4v` drafts from the context where the
-  answer repeats it: an answer that copies a text runs at 187-204 t/s instead of 80. Other answers get no drafts and
+  answer repeats it: an answer that copies a text runs at 187-204 t/s instead of 83. Other answers get no drafts and
   lose nothing.
 - **Experts in the short-row shape.** At one token the RX 7900 XT ran each expert row with 8 warps, most of them idle
   on Inkling's short rows; one warp per row and four rows per block made answers 7% faster.
