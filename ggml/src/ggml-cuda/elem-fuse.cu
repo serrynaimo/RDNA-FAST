@@ -190,6 +190,35 @@ static __global__ void row_norm_div_f32(const float * x_ptr, float * dst_ptr, co
     }
 }
 
+// rows of up to CUDA_REDUCE_ROWS_SHORT_NCOLS (Inkling's expert weights: 8): one thread per row, the row sum added left to
+// right as reduce_rows_f32_short does. RX 7900 XT, Inkling 2 Mini NVFP4 (2026-12-03): the block reduction rounded unlike
+// the separate SUM_ROWS since upstream #33187 gave it the short row kernel
+template <bool clamp, bool has_scale>
+static __global__ void row_norm_div_short_f32(const float * x_ptr, float * dst_ptr, const int ncols, const int64_t nrows,
+        const float p0, const float p1, const float out_scale, const float out_bias) {
+    const float * x   = x_ptr;   // dst may be x (ggml_cuda_elem_overlap_ok): each thread reads its row before it writes it
+    float       * dst = dst_ptr;
+    const int64_t row = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    if (row >= nrows) {
+        return;
+    }
+    const float * xr = x + row*ncols;
+    float sum = 0.0f;
+    for (int col = 0; col < ncols; ++col) {
+        sum += xr[col];
+    }
+    ggml_cuda_pdl_lc();
+
+    const float d = clamp ? fminf(fmaxf(sum, p0), p1) : __fmaf_rn(p0, sum, p1);
+
+    for (int col = 0; col < ncols; ++col) {
+        const float v = xr[col] / d;
+        dst[row*ncols + col] = has_scale ? __fmaf_rn(out_scale, v, out_bias) : v;
+    }
+}
+
 int ggml_cuda_match_row_norm_div(const ggml_cgraph * cgraph, int i, ggml_cuda_row_norm_div_match & match) {
     if (i + 2 >= cgraph->n_nodes) {
         return 0;
@@ -263,6 +292,21 @@ void ggml_cuda_op_row_norm_div(ggml_backend_cuda_context & ctx, const ggml_cuda_
     const ggml_tensor * x = match.x;
     const int     ncols = x->ne[0];
     const int64_t nrows = ggml_nrows(x);
+
+    if (ncols <= CUDA_REDUCE_ROWS_SHORT_NCOLS) {
+        const ggml_cuda_kernel_launch_params launch_params =
+            ggml_cuda_kernel_launch_params(dim3((nrows + 255) / 256, 1, 1), dim3(256, 1, 1), 0, ctx.stream());
+        auto launch = [&](auto kernel) {
+            ggml_cuda_kernel_launch(kernel, launch_params, (const float *) x->data, (float *) match.dst->data, ncols, nrows,
+                match.p0, match.p1, match.out_scale, match.out_bias);
+        };
+        if (match.clamp) {
+            match.has_scale ? launch(row_norm_div_short_f32<true, true>) : launch(row_norm_div_short_f32<true, false>);
+        } else {
+            match.has_scale ? launch(row_norm_div_short_f32<false, true>) : launch(row_norm_div_short_f32<false, false>);
+        }
+        return;
+    }
 
     // the block size of sum_rows_f32_cuda for this shape
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;

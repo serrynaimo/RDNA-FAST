@@ -717,10 +717,15 @@ static __global__ void mul_mat_vec_f_skinny(
             xf.x = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&xb)[0]);
             xf.y = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&xb)[1]);
         }
+        // the per-lane steps of mul_mat_vec_f (two ggml_cuda_mad): with K <= 64 that kernel also takes one warp per row
+        // with column pair l on lane l, so the two agree bit for bit whichever runs. RX 7900 XT, Inkling 2 Mini NVFP4
+        // (2026-12-03): with x.x*y.x + x.y*y.y here, Inkling's one-token depth mix product (K = 2..32, 2304 rows) rounded
+        // one way when it ran on its own (here) and another when MMVF fused its ADD or the depth mix kernel took it
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
             const float2 yf = y2[j*stride_col_y2 + col2];
-            sumf[j] += xf.x*yf.x + xf.y*yf.y;
+            ggml_cuda_mad(sumf[j], xf.x, yf.x);
+            ggml_cuda_mad(sumf[j], xf.y, yf.y);
         }
     }
 #pragma unroll

@@ -20,7 +20,8 @@
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
 // Indexed bias of FLASH_ATTN_EXT (upstream #33063 / #33178): src[6] bias [n_bins, n_head, n_q] F32, src[7] bias_idxs
-// [n_kv, n_q] I32, the queries of all streams flattened. Only the mma kernel applies it (fattn.cu routes nothing else).
+// [n_kv, n_q] I32, the queries of all streams flattened. The mma and the vec kernel apply it (fattn.cu routes nothing
+// else).
 struct fattn_bias_indexed {
     const float   * bias;
     const int32_t * bias_idxs;

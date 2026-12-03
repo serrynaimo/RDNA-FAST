@@ -1,6 +1,7 @@
 #include "depth-mix.cuh"
 #include "mmvf.cuh"
 #include "fwht.cuh"
+#include "softmax.cuh"
 #include "ggml-backend-impl.h"
 
 #include <cstdio>
@@ -139,8 +140,43 @@ static __global__ void __launch_bounds__(DEPTH_MIX_BLOCK, 1) depth_mix_f32(const
     }
     __syncthreads();
 
-    // SOFT_MAX_EXT without mask and sinks as soft_max_f32 with one warp per row (n <= WARP_SIZE)
-    if (warp < nq) {
+    // SOFT_MAX_EXT without mask and sinks as soft_max_f32_cuda computes it: rows of up to CUDA_SOFT_MAX_SHORT_NCOLS as
+    // soft_max_f32_short (one thread per row, the exps added left to right), longer rows as soft_max_f32 with one warp
+    // per row (n <= WARP_SIZE, the exps added by warp_reduce_sum). RX 7900 XT, Inkling 2 Mini NVFP4 (2026-12-03, window
+    // d10): with the warp sum for every n the mixes of 3..8 rows rounded unlike the separate ops, and the KLD moved
+    // whenever an allocation change flipped one of them between fused and separate
+    if (n <= CUDA_SOFT_MAX_SHORT_NCOLS) {
+        if (tid < nq) {
+            float vals[CUDA_SOFT_MAX_SHORT_NCOLS];
+            float max_val = -INFINITY;
+#pragma unroll
+            for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
+                if (col < n) {
+                    vals[col] = raw[tid*n + col]*p.scale + 0.0f;
+                    max_val = max(max_val, vals[col]);
+                }
+            }
+            float sum = 0.0f;
+#pragma unroll
+            for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
+                if (col < n) {
+                    vals[col] = expf(vals[col] - max_val);
+                    sum += vals[col];
+                }
+            }
+            const float inv_sum = 1.0f / sum;
+#pragma unroll
+            for (int col = 0; col < CUDA_SOFT_MAX_SHORT_NCOLS; ++col) {
+                if (col < n) {
+                    const float s = vals[col]*inv_sum;
+                    sc[tid*n + col] = s;
+                    if (p.scores && blockIdx.x == 0) {
+                        p.scores[col + tid*p.scores_s1 + t*p.scores_s2] = s;
+                    }
+                }
+            }
+        }
+    } else if (warp < nq) {
         const int col = lane;
         float max_val = -INFINITY;
         float val     = 0.0f;
@@ -169,10 +205,11 @@ static __global__ void __launch_bounds__(DEPTH_MIX_BLOCK, 1) depth_mix_f32(const
     const int e0 = blockIdx.x*p.rows_per_block;
     const int e1 = min(ncols, e0 + p.rows_per_block);
 
-    // out = states_t^T scores as mul_mat_vec_f<float, float, nq, WARP_SIZE> computes it with one warp per row: lane l
-    // accumulates columns 2l and 2l + 1 (n <= 32, one iteration), then warp_reduce_sum adds lane l^o to lane l for
-    // o = 16, 8, 4, 2, 1. Here one thread per row forms the same 32 lane partials (zero past n/2) and the same additions
-    // that end in lane 0. Floating-point addition is commutative, so a + b and b + a round alike.
+    // out = states_t^T scores as mul_mat_vec_f<float, float, nq, WARP_SIZE> computes it with one warp per row (and
+    // mul_mat_vec_f_skinny at one token, with the same per-lane steps): lane l accumulates columns 2l and 2l + 1 (n <= 32,
+    // one iteration), then warp_reduce_sum adds the lanes. Here one thread per row forms the same 32 lane partials (zero
+    // past n/2) and adds them as warp_reduce_sum_serial (common.cuh) repeats the warp reduction. Inkling's mixes are 2-5
+    // rows: one warp per row here left most lanes idle, RX 7900 XT one-token decode -1.7% (2026-12-03)
     if (p.out) {
         const int nh = n / 2;
         for (int e = e0 + tid; e < e1; e += DEPTH_MIX_BLOCK) {
@@ -193,28 +230,19 @@ static __global__ void __launch_bounds__(DEPTH_MIX_BLOCK, 1) depth_mix_f32(const
                     const float x1 = k + 1 < n - 1 ? xr[(k + 1)*xs] : xn;
 #pragma unroll
                     for (int j = 0; j < nq; ++j) {
-                        float sumf = 0.0f;
-                        ggml_cuda_mad(sumf, x0, sc[j*n + k]);
-                        ggml_cuda_mad(sumf, x1, sc[j*n + k + 1]);
-                        v[j][l] = sumf;
+                        ggml_cuda_mad(v[j][l], x0, sc[j*n + k]);
+                        ggml_cuda_mad(v[j][l], x1, sc[j*n + k + 1]);
                     }
                 }
             }
 #pragma unroll
             for (int j = 0; j < nq; ++j) {
-                // o = 16: lanes 16..31 hold 0
+                float lanes[WARP_SIZE];
 #pragma unroll
-                for (int l = 0; l < WARP_SIZE/2; ++l) {
-                    v[j][l] = __fadd_rn(v[j][l], 0.0f);
+                for (int l = 0; l < WARP_SIZE; ++l) {
+                    lanes[l] = l < WARP_SIZE/2 ? v[j][l] : 0.0f;
                 }
-#pragma unroll
-                for (int o = WARP_SIZE/4; o > 0; o >>= 1) {
-#pragma unroll
-                    for (int l = 0; l < o; ++l) {
-                        v[j][l] = __fadd_rn(v[j][l], v[j][l + o]);
-                    }
-                }
-                p.out[e + j*p.out_s1 + t*p.out_s2] = v[j][0];
+                p.out[e + j*p.out_s1 + t*p.out_s2] = warp_reduce_sum_serial<WARP_SIZE>(lanes);
             }
         }
     }
@@ -294,6 +322,19 @@ static void depth_mix_shadow_add(const ggml_cgraph * cgraph, int end, const ggml
     depth_mix_shadow_list().push_back(e);
 }
 
+bool ggml_cuda_depth_mix_shadow_poll(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, int i) {
+    if (!depth_mix_shadow() || depth_mix_shadow_list().empty()) {
+        return false;
+    }
+    depth_mix_shadow_check(cgraph, i, ctx->stream());
+    for (const auto & e : depth_mix_shadow_list()) {
+        if (e.graph == cgraph && e.end >= i) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool depth_mix_debug() {
     static const bool debug = getenv("GGML_CUDA_DEPTH_MIX_DEBUG") != nullptr;
     return debug;
@@ -307,12 +348,6 @@ static bool depth_mix_rows_ok(const ggml_tensor * t) {
 
 int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i, depth_mix_memory_check_t memory_ok,
         int i_rms) {
-    if (i_rms >= 0 && depth_mix_shadow()) {
-        return 0; // the shadow check compares the chain from its CONCAT on
-    }
-    if (depth_mix_shadow()) {
-        depth_mix_shadow_check(cgraph, i, ctx->stream());
-    }
 
     // the chain starts after the RMS_NORM of the current state, which stays its own op, in one of two forms:
     //   (a) CONCAT (prev_t, RESHAPE(normed), dim 0), CONCAT (prev, normed, dim 1), [REPEAT,] MUL_MAT, SOFT_MAX, [MUL_MAT]
@@ -628,8 +663,9 @@ int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * ctx, ggml_cgraph * 
     const bool shadow = depth_mix_shadow();
     if (shadow) {
         char desc[128];
-        snprintf(desc, sizeof(desc), "node %d n %d nq %d T %d out %d writes %d%d%d", i, (int) n, (int) nq, (int) T, mm2 != nullptr,
-            write_cat_s, write_cat_t, write_sm);
+        snprintf(desc, sizeof(desc), "node %d n %d nq %d T %d out %d writes %d%d%d norm %d%d blocks %d", i, (int) n, (int) nq, (int) T,
+            mm2 != nullptr, write_cat_s, write_cat_t, write_sm, x != nullptr, write_rms, nsplit);
+        if (p.normed_out) { depth_mix_shadow_add(cgraph, end, rms, p.normed_out, desc); }
         if (p.out)      { depth_mix_shadow_add(cgraph, end, mm2,   p.out,      desc); }
         if (p.scores)   { depth_mix_shadow_add(cgraph, end, sm,    p.scores,   desc); }
         if (p.states)   { depth_mix_shadow_add(cgraph, end, cat_s, p.states,   desc); }

@@ -142,7 +142,7 @@ static __global__ void soft_max_f32(
     }
 }
 
-#define CUDA_SOFT_MAX_SHORT_NCOLS 8
+// [TAG_INKLING_FUSIONS] CUDA_SOFT_MAX_SHORT_NCOLS is in softmax.cuh: the depth mix fusion repeats the short row kernel
 
 template <typename T>
 static __global__ void soft_max_f32_short(

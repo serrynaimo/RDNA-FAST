@@ -990,9 +990,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_unbiased(const int devi
 }
 
 // [TAG_FA_BIAS_INDEXED] upstream #33193: the indexed bias (ggml_flash_attn_ext_set_bias) runs on the mma kernel where the
-// op without it would, with packed Q heads (ncols2 >= 2: a shared mask, GQA), D 64 / 128 and no logit softcap. Anything
-// else is unsupported here and the graph builds the dense bias mask instead (upstream's tile and vec versions, #33063,
-// sit on the FA loader refactor #32901 we do not have).
+// op without it would, with packed Q heads (ncols2 >= 2: a shared mask, GQA), D 64 / 128 and no logit softcap, and on
+// the vec kernel ([TAG_FA_BIAS_VEC], our own). Anything else is unsupported here and the graph builds the dense bias
+// mask instead (upstream's tile and vec versions, #33063, sit on the FA loader refactor #32901 we do not have).
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel_unbiased(device, dst);
     if (!ggml_flash_attn_ext_has_bias(dst)) {
@@ -1009,14 +1009,21 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const int cc        = ggml_cuda_info().devices[device].cc;
     const int gqa_ratio = Q->ne[2] / K->ne[2];
 
-    const bool ok = ggml_flash_attn_ext_bias_is_indexed(dst) && kernel == BEST_FATTN_KERNEL_MMA_F16 &&
+    const bool common = ggml_flash_attn_ext_bias_is_indexed(dst) &&
         (Q->ne[0] == 64 || Q->ne[0] == 128) && V->ne[0] == Q->ne[0] && logit_softcap == 0.0f &&
-        !dst->src[5] && ggml_get_op_params_i32(dst, 4) == 0 && (cc != GGML_CUDA_CC_VOLTA || gqa_ratio % 2 == 0) &&
+        !dst->src[5] && ggml_get_op_params_i32(dst, 4) == 0 &&
         // [TAG_FA_BIAS_OFF32] the mask loader indexes the table, the bins and the mask with 32-bit offsets
         ggml_nelements(dst->src[6]) <= INT32_MAX && ggml_nelements(dst->src[7]) <= INT32_MAX &&
-        (!dst->src[3] || ggml_nelements(dst->src[3]) <= INT32_MAX) &&
-        ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) >= 2;
-    return ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        (!dst->src[3] || ggml_nelements(dst->src[3]) <= INT32_MAX);
+    if (common && kernel == BEST_FATTN_KERNEL_MMA_F16 && (cc != GGML_CUDA_CC_VOLTA || gqa_ratio % 2 == 0) &&
+            ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) >= 2) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+    // [RDNA-FAST] [TAG_FA_BIAS_VEC] the vec kernel (decode) applies it too, rounded as the dense bias mask is
+    if (common && kernel == BEST_FATTN_KERNEL_VEC && K->ne[1] == dst->src[7]->ne[0]) {
+        return BEST_FATTN_KERNEL_VEC;
+    }
+    return BEST_FATTN_KERNEL_NONE;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {

@@ -571,6 +571,36 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
     }
 }
 
+// ROCmFPX [TAG_INKLING_FUSIONS]: the additions of warp_reduce_sum_impl<float, width> above, made by one thread that holds
+// all width lane values (v is overwritten, the sum is v[0]), for kernels that fold other threads' partials into one thread
+// and must round as the warp reduction does (the depth mix fusion). HIP's DPP steps add lanes 1, 2, 4, 8, 16 apart in that
+// order (neighbours first), the shuffle loop adds lanes width/2 apart first; a + b and b + a round alike. Repeat any change
+// of warp_reduce_sum_impl here; GGML_CUDA_DEPTH_MIX_SHADOW=1 (depth-mix.cu) shows a mismatch as differing outputs.
+template<int width = WARP_SIZE>
+static __device__ __forceinline__ float warp_reduce_sum_serial(float * v) {
+    static_assert(width >= 2 && width <= 32 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 32");
+#if defined(GGML_USE_HIP)
+    if constexpr (width <= ggml_cuda_get_physical_warp_size()) {
+#pragma unroll
+        for (int d = 1; d < width; d <<= 1) {
+#pragma unroll
+            for (int l = 0; l < width; l += 2*d) {
+                v[l] = __fadd_rn(v[l], v[l + d]);
+            }
+        }
+        return v[0];
+    }
+#endif // defined(GGML_USE_HIP)
+#pragma unroll
+    for (int o = width/2; o > 0; o >>= 1) {
+#pragma unroll
+        for (int l = 0; l < o; ++l) {
+            v[l] = __fadd_rn(v[l], v[l + o]);
+        }
+    }
+    return v[0];
+}
+
 template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE

@@ -41,7 +41,6 @@ static __global__ void flash_attn_ext_vec(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t nb31, const int64_t nb32, const int64_t nb33,
         const fattn_bias_indexed bias) {
-    GGML_UNUSED(bias); // the indexed bias goes to the mma kernel only (fattn.cu)
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
     const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
@@ -183,6 +182,19 @@ static __global__ void flash_attn_ext_vec(
     const half * maskh  = mask ? (const half  *) (mask + nb33*(sequence % ne33) + nb32*(head % ne32) + nb31*ic0) : nullptr;
 
     const float slope = get_alibi_slope(max_bias, head, n_head_log2, m0, m1);
+
+    // [RDNA-FAST] [TAG_FA_BIAS_VEC] the indexed bias (fattn.cu admits it at D 64 / 128): each key gets
+    // half(table[bins[key]] + mask), the per-head mask the graph builds without it (build_attn with the rel input and
+    // kq_b: an F32 add, then a cast to F16), bit for bit. Rows of query ic0 + j of this sequence, the queries of all streams flattened.
+    constexpr bool bias_vec = D <= 128;
+    const float   * bias_row[ncols];
+    const int32_t * bins_row[ncols];
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        const int64_t q_all = int64_t(sequence)*int(ne01.z) + min(ic0 + j, int(ne01.z) - 1);
+        bias_row[j] = bias_vec && bias.bias ? bias.bias + q_all*bias.query_stride + head*bias.n_bins : nullptr;
+        bins_row[j] = bias_vec && bias.bias ? bias.bias_idxs + q_all*bias.n_keys : nullptr;
+    }
 
     static_assert(D % (2*WARP_SIZE) == 0, "D not divisible by 2*WARP_SIZE == 64.");
     constexpr int nwarps = nthreads / WARP_SIZE;
@@ -355,7 +367,11 @@ static __global__ void flash_attn_ext_vec(
                 }
 
                 if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                    sum += slope*__half2float(maskh[j*mask_row_stride + i_KQ]);
+                    float m = __half2float(maskh[j*mask_row_stride + i_KQ]);
+                    if (bias_vec && bias.bias) {
+                        m = __half2float(__float2half(bias_row[j][bins_row[j][k_VKQ_0 + i_KQ]] + m));
+                    }
+                    sum += slope*m;
                 }
 
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -603,7 +619,7 @@ static __global__ void flash_attn_ext_vec(
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              nb31, nb32, nb33, bias);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }
