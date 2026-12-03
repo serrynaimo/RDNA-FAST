@@ -44,15 +44,16 @@ Every flag and variable is explained in [FLAGS.md](../FLAGS.md).
 
 ## Speed
 
-RX 7900 XT 20 GB, ROCm 10.1, the command above. Details and the comparison with LM Studio: [README](../../README.md#speed).
+RX 7900 XT 20 GB, ROCm 10.2, the command above, 3 December 2026 (v1.1.0). Details and the comparison with LM Studio:
+[README](../../README.md#speed).
 
 | | |
 | --- | ---: |
-| Two-agent session (4k to 41k tokens, 14 requests) | 93 s (LM Studio: 130 s) |
-| Prompts at 4k / 17k / 41k depth | 1,035 / 916 / 710 t/s |
-| Answers at 4k / 17k / 41k depth | 70.1 / 66.7 / 65.3 t/s |
-| Code edit that copies the prompt | 315 t/s |
-| Answers, prose / code (peak) | 61.2 / 95.8 t/s |
+| Two-agent session (4k to 41k tokens, 14 requests) | 88 s (LM Studio: 130 s) |
+| Prompts at 4k / 17k / 41k depth | 1,052 / 926 / 725 t/s |
+| Answers at 4k / 17k / 41k depth | 75.3 / 73.3 / 71.1 t/s |
+| Code edit that copies the prompt | 322 t/s |
+| Answers, prose / code (peak) | 67.9 / 104.1 t/s |
 
 ## What we learned
 
@@ -73,3 +74,6 @@ RX 7900 XT 20 GB, ROCm 10.1, the command above. Details and the comparison with 
 - **Context.** 96k leaves room for a Windows desktop beside the model. With little else on the card, 128k
   (`-c 131072`) fits too; a context that spills into shared memory makes every prompt up to 2x slower.
 - **`-ub 2048`** made prompts 3-4% faster than 1024 at the same VRAM.
+- **Small inputs in one upload.** The decode work for Inkling 2 Mini (a step's small inputs uploaded by one kernel,
+  Q8_0 products on the 32-bit activations) also cut Swift's time per verify pass by 7% (41.6 to 38.7 ms): answers
+  4-8% faster, the two-agent session 91 to 89 s on average.

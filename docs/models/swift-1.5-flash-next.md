@@ -45,17 +45,19 @@ Windows the first GPU work after that waits for the driver. Every expert-handoff
 
 ## Speed
 
-RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.1, the command above (with the MTP draft), November 2026.
+RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above (with the MTP draft), 3 December 2026
+(v1.1.0).
 
 | | |
 | --- | ---: |
-| 700-token prompt | 2.6 s |
-| 3.8k / 15k-token prompt | 416 / 427-435 t/s |
-| Answers, short | 49.9-55.2 t/s |
-| Answers, copying a 1,200-token text | 76.8 t/s |
-| Answers after a 4k-token prompt | 41.2 t/s |
-| Two-agent session: prompts at 4k / 17k / 41k depth | 326 / 368 / 364 t/s |
-| Two-agent session: answers at 4k / 17k / 41k depth | 35.1 / 37.4 / 37.2 t/s |
+| 700-token prompt | 3.8 s |
+| 3.8k / 15k-token prompt | 385 / 410 t/s |
+| Answers, short | 38.4-49.9 t/s |
+| Answers, copying a 1,200-token text | 83.2 t/s |
+| Answers after a 4k-token prompt | 45.9 t/s |
+| Two-agent session (14 requests) | 301 s |
+| Two-agent session: prompts at 4k / 17k / 41k depth | 354 / 455 / 468 t/s |
+| Two-agent session: answers at 4k / 17k / 41k depth | 41.9 / 43.2 / 49.1 t/s |
 
 ## What we learned
 
@@ -74,4 +76,7 @@ RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.1, the command above (with t
 - **`--expert-copy DIR`** reads the experts from an unmapped copy of the model: prompts and short answers got faster,
   long answers slower. Worth trying with the copy on a second SSD.
 - **Keep `-ub 2048`.** A bigger batch makes the compute buffers larger and leaves fewer experts in VRAM.
+- **Small inputs in one upload.** The decode work for Inkling 2 Mini (a step's small inputs uploaded by one kernel,
+  Q8_0 products on the 32-bit activations) cut Flash-Next's time per verify pass by 18% (67 to 55 ms): answers in the
+  two-agent session 12-38% faster, copied text 10%, the session 310 to 301 s.
 - **Vision:** the repository has a `mmproj` for this model; we haven't tested it.

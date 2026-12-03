@@ -27,7 +27,7 @@ set LLAMA_MAX_QUEUED=3
 llama-server -m Inkling-2-Mini-NVFP4.gguf --mmproj mmproj-Inkling-2-Mini-Q8_0.gguf --no-mmproj-offload ^
   -dev ROCm0 -ngl 999 -fa on --jinja --load-mode dio --gpu-keepalive-ms 2000 ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
-  -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 ^
+  -ctk q4_0 -ctv q4_0 -b 2048 -ub 1024 ^
   --spec-type ngram-map-k4v --spec-draft-n-max 4 ^
   --ctx-checkpoints 8 --checkpoint-min-step 2048 ^
   --cache-ram 0 --cache-disk D:\llama-cache --cache-disk-limit 65536 --cache-disk-checkpoints 4 ^
@@ -39,15 +39,18 @@ Sampling comes from the model file (Thinking Machines' defaults), so there is no
 
 ## Speed
 
-RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 1 December 2026 (main after v1.0.6).
+RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 3 December 2026 (v1.1.0).
 
 | | |
 | --- | ---: |
-| 3.9k-token prompt | 1,226 t/s |
-| 15.5k-token prompt | 1,082 t/s |
-| Answers | 58 t/s |
-| Answers that copy from the context | 156 t/s |
-| VRAM after the 15.5k prompt | 18.9 GB, nothing spilled to shared memory |
+| 3.9k-token prompt | 2,232 t/s |
+| 15.5k-token prompt | 2,147 t/s |
+| 100k-token prompt | 1,421 t/s |
+| Answers | 79.6 t/s |
+| Answers after a 15.5k-token prompt | 73.6 t/s |
+| Answers that copy from the context | 187 t/s |
+| Two requests at once | 119 t/s together |
+| VRAM after the 100k prompt | 19.6 GB, nothing spilled to shared memory |
 
 ## What we learned
 
@@ -57,35 +60,47 @@ RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 1 December 2026 
   prompt). RDNA-FAST builds it one head at a time for long batches, with the same results, which makes 128k fit.
 - **One gather for the distance bias.** RDNA-FAST gathers the bias straight into the layout the attention reads;
   llama.cpp transposes the table, gathers, and transposes the result back. Prompts run 13-49% faster.
+- **The distance bias inside the attention.** RDNA-FAST's attention now adds the bias itself from the small table of
+  biases by distance (llama.cpp's API from #33178, the kernel of #33193) instead of reading a bias per head and token
+  pair: prompts 21-36% faster. The table's own matmul and the attention sink's subtraction run as one kernel
+  (prompts 3-4% faster).
 - **Fewer, fused kernels.** A token runs 48 layer passes of small kernels. Fusing Inkling's SiTU gate, loop
   controllers, depth mix and short convolution (after unslothai's llama.cpp, MIT) cut the kernels per answer token from
   about 4,800 to 3,100: answers 16% faster, prompts 9-13%. The fusions and kernels of the 30 November sync added
-  another 7% to answers.
+  another 7% to answers; the depth mix computing its own RMS norm 1.5% more.
+- **Small inputs in one upload.** An answer token needs 57 small inputs on the GPU, 48 of them Inkling's per-layer
+  positions. On Windows each copy from ordinary memory took about 60 us, and the GPU sat idle 4.4 of 17.3 ms per
+  token. RDNA-FAST copies them into pinned memory and uploads them with one kernel: answers 57.5 to 71.4 t/s.
+- **8-bit weights on 32-bit activations.** Inkling's dense weights are Q8_0. For one or two tokens RDNA-FAST multiplies
+  them with the 32-bit activations as they are instead of rounding those to 8 bits first, and the products that read
+  the same input run as one launch (after Makdok's llama.cpp-inkling2-amd, MIT): answers 72 to 79 t/s, and closer to
+  the Q8_0 reference (KL divergence 0.0054 against 0.0062 at one token per batch).
 - **NVFP4 keeps the experts as released.** Thinking Machines ship the experts of layers 0-19 in NVFP4 (4-bit values
   with a scale for every 16) and those of layers 20-23 in MXFP8. ggml-org's NVFP4 GGUF keeps the NVFP4 experts as they
   are and stores the rest at Q8_0; their IQ4_NL rounds the same experts a second time. Against a Q8_0, at the same
   17.6 GB: mean KL divergence 0.0055 for the NVFP4 and 0.0113 for the IQ4_NL, the same top token 97.4% and 96.2% of
-  the time. The RX 7900 XT has no FP4 math, so NVFP4 unpacks to 8-bit integers like any 4-bit quant: answers run as
-  fast as with the IQ4_NL, prompts about 6% slower. With a scale for every 16 weights, the expert kernel for prompt
-  batches scales the matrix cores' results twice as often as for the IQ4_NL (17-20% slower per call). RDNA-FAST loads
-  NVFP4's prompt tiles the way its own ROCmFP4 kernels do, a whole warp reading one row, which made these prompts 4-5%
-  faster.
-- **Keep `-ub 512`.** `-ub 768 -b 2304` (three full batches per chunk) makes prompts 5-8% faster, but takes 19.4 GB
-  after a 15.5k prompt against 18.9 GB, and one of two IQ4_NL starts on an empty card landed 1.7 GB in shared memory.
-- **An IQ4_XS for faster prompts.** We serve an IQ4_XS made from ggml-org's BF16 with their imatrix and their IQ4_NL
-  recipe, only the gate and up experts of layers 0-19 at IQ4_XS (17.2 GB, not published). It scores like the IQ4_NL
-  (mean KL divergence 0.0117 against 0.0113) and saves 0.4 GB, which leaves room for `-ub 768 -b 2304`: prompts run
-  at 1,426 and 1,242 t/s, 15-16% faster than the NVFP4 with the command above, at twice its KL divergence.
+  the time.
+- **NVFP4 experts on the matrix cores.** The RX 7900 XT has no FP4 math. For prompts, each 4-bit tile of an expert is
+  decoded to 16-bit once per tile of tokens and multiplied on the matrix cores in 16-bit with 32-bit sums, which is
+  exact for NVFP4 (learned from vulkan_tf): prompts 24% faster than with the 8-bit integer kernel, and a lower KL
+  divergence (0.0051 against 0.0057).
+- **`-ub 1024`.** With the prompt kernels above, 1024-token batches make prompts 6-8% faster than 512 and still fit:
+  19.4 GB after the load, 19.6 GB after a 100k-token prompt, nothing in shared memory.
+- **An IQ4_XS.** We made an IQ4_XS from ggml-org's BF16 with their imatrix and their IQ4_NL recipe, only the gate and
+  up experts of layers 0-19 at IQ4_XS (17.2 GB, not published). It scores like the IQ4_NL (mean KL divergence 0.0117
+  against 0.0113) and ran prompts 15-16% faster than the NVFP4 until the NVFP4 experts got the matrix-core kernel
+  above. We serve the NVFP4.
 - **N-gram drafting.** The GGUF has no draft head. `--spec-type ngram-map-k4v` drafts from the context where the
-  answer repeats it: an answer that copies a text runs at 110-160 t/s instead of 58. Other answers get no drafts and
+  answer repeats it: an answer that copies a text runs at 187-204 t/s instead of 80. Other answers get no drafts and
   lose nothing.
 - **Experts in the short-row shape.** At one token the RX 7900 XT ran each expert row with 8 warps, most of them idle
   on Inkling's short rows; one warp per row and four rows per block made answers 7% faster.
 - **Two slots without a tax.** Each slot attends only over its own range of the shared pool, so a 35k-token
   conversation in the other slot no longer slows the active one: prompts 732 to 1,301 t/s, answers 49.6 to 54.4 t/s.
-- **Block drafters on bigger cards.** On a 24 GB card, incoai's DFlash2 drafter (Q8_0, 538 MB, 1.0 GB more VRAM) makes
-  one request's greedy answers at 16k 46% faster (70 to 102 t/s), Inkling's own DSpark 15% (80 t/s). With two requests
-  at once both are slower than none, and neither fits beside 128k and two slots in 20 GB.
+- **Block drafters on bigger cards.** Measured before the decode work of 3 December: on a 24 GB card, incoai's DFlash2
+  drafter (Q8_0, 538 MB, 1.0 GB more VRAM) makes one request's greedy answers at 16k 46% faster (70 to 102 t/s),
+  Inkling's own DSpark 15% (80 t/s). With two requests at once both are slower than none, and neither fits beside 128k
+  and two slots in 20 GB.
   [Flags](../FLAGS.md#block-drafters)
 - **Tool calls work for plain requests.** Asked to "check the weather in Singapore", it calls the tool. Asked to say
   what it will do first and then call the tool, it writes the sentence and ends its turn without the call (0 of 3).
