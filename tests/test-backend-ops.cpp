@@ -4900,6 +4900,186 @@ struct test_l2_clip_folded : public test_case {
     }
 };
 
+// [RDNA-FAST] [TAG_KV_ROT_STORE] the inputs of a Hadamard-rotated KV cache as build_attn makes them: [x*w ->] l2_norm
+// [-> *f with one f per token] or rms_norm, the rotation (llama_mul_mat_hadamard) and, for a cache type, the store of
+// the rotated K or V rows into the cache (llama_kv_cache::cpy_k); F32 = the rotated rows of Q
+struct test_kv_rot_store : public test_case {
+    const ggml_type              type_dst;
+    const ggml_type              type_idx;
+    const std::array<int64_t, 3> ne; // head dim, heads, tokens
+    const int64_t                n_rot;
+    const bool                   rms;
+    const bool                   with_w;
+    const bool                   with_f;
+    const int64_t                n_cells = 64;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "KV_ROT_STORE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_dst, type_idx, ne, n_rot, rms, with_w, with_f);
+    }
+
+    double max_nmse_err() override {
+        // the CPU rounds the rotation in another order: a quantized value may land one step away (see test_set_rows)
+        if (type_dst == GGML_TYPE_Q4_0) {
+            return (1.0/8.0)*(1.0/8.0);
+        }
+        if (type_dst == GGML_TYPE_Q8_0) {
+            return (1.0/64.0)*(1.0/64.0);
+        }
+        return 1e-6;
+    }
+
+    test_kv_rot_store(ggml_type type_dst, ggml_type type_idx, std::array<int64_t, 3> ne, int64_t n_rot, bool rms, bool with_w,
+            bool with_f)
+        : type_dst(type_dst), type_idx(type_idx), ne(ne), n_rot(n_rot), rms(rms), with_w(with_w), with_f(with_f) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t D = ne[0];
+        const int64_t H = ne[1];
+        const int64_t T = ne[2];
+
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H, T);
+        ggml_set_name(a, "a");
+        ggml_tensor * cur = ggml_scale(ctx, a, 1.0f);
+        if (rms) {
+            cur = ggml_rms_norm(ctx, cur, 5e-6f);
+        } else {
+            if (with_w) {
+                ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, H);
+                ggml_set_name(w, "w");
+                cur = ggml_mul(ctx, cur, w);
+            }
+            cur = ggml_l2_norm(ctx, cur, 22.6f);
+            if (with_f) {
+                ggml_tensor * f = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, T);
+                ggml_set_name(f, "f");
+                cur = ggml_mul(ctx, cur, f);
+            }
+        }
+
+        ggml_tensor * rot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rot, n_rot);
+        ggml_set_name(rot, "rot");
+        ggml_tensor * r = ggml_mul_mat(ctx, rot, ggml_reshape_2d(ctx, cur, n_rot, ggml_nelements(cur)/n_rot));
+        ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+        if (type_dst == GGML_TYPE_F32) {
+            ggml_set_name(r, "out");
+            return r;
+        }
+        r = ggml_reshape_4d(ctx, r, D, H, T, 1);
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_dst, D*H, n_cells);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * idx = ggml_new_tensor_1d(ctx, type_idx, T);
+        ggml_set_name(idx, "idx");
+        ggml_tensor * out = ggml_set_rows(ctx, cache, ggml_view_2d(ctx, r, D*H, T, r->nb[2], 0), idx);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "rot") == 0) {
+                // Sylvester's Hadamard matrix, scaled to be orthonormal (test_mul_mat_hadamard)
+                std::vector<float> data(n_rot*n_rot);
+                const float scale = 1.0f/sqrtf((float) n_rot);
+                for (int64_t r = 0; r < n_rot; r++) {
+                    for (int64_t i = 0; i < n_rot; i++) {
+                        int pop = 0;
+                        for (int64_t b = r & i; b; b >>= 1) {
+                            pop += (int) (b & 1);
+                        }
+                        data[r*n_rot + i] = pop % 2 == 0 ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+                init_set_rows_row_ids(t, (int) n_cells);
+            } else {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            }
+        }
+    }
+};
+
+// [TAG_ROT_GATE] the attention output of a rotated V cache rotated back (MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD) and gated
+// by the sigmoid of a gate (Inkling 2's attention output), as the model builds it
+struct test_rot_gate : public test_case {
+    const std::array<int64_t, 3> ne; // head dim, heads, tokens
+    const int64_t                n_rot;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ROT_GATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, n_rot);
+    }
+
+    test_rot_gate(std::array<int64_t, 3> ne, int64_t n_rot) : ne(ne), n_rot(n_rot) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t D = ne[0];
+        const int64_t H = ne[1];
+        const int64_t T = ne[2];
+
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, H, T);
+        ggml_set_name(a, "a");
+        ggml_tensor * kqv = ggml_scale(ctx, a, 1.0f);
+
+        ggml_tensor * rot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rot, n_rot);
+        ggml_set_name(rot, "rot");
+        ggml_tensor * r = ggml_mul_mat(ctx, rot, ggml_reshape_2d(ctx, kqv, n_rot, ggml_nelements(kqv)/n_rot));
+        ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
+        r = ggml_reshape_2d(ctx, r, D*H, T);
+
+        // the gate is an input: in the model its projection runs before the rotation (with the other projections of the
+        // layer's input), a node between the RESHAPE and the SIGMOID would keep the backend from fusing them
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*H, T);
+        ggml_set_name(g, "g");
+
+        ggml_tensor * out = ggml_mul(ctx, r, ggml_sigmoid(ctx, g));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (strcmp(t->name, "rot") == 0) {
+                // Sylvester's Hadamard matrix, scaled to be orthonormal (test_mul_mat_hadamard)
+                std::vector<float> data(n_rot*n_rot);
+                const float scale = 1.0f/sqrtf((float) n_rot);
+                for (int64_t r = 0; r < n_rot; r++) {
+                    for (int64_t i = 0; i < n_rot; i++) {
+                        int pop = 0;
+                        for (int64_t b = r & i; b; b >>= 1) {
+                            pop += (int) (b & 1);
+                        }
+                        data[r*n_rot + i] = pop % 2 == 0 ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            }
+        }
+    }
+};
+
 // the causal short conv of Inkling 2 as convolve() builds it: CONCAT(past, cur^T), the state store (a CPY of the last
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it
@@ -12069,6 +12249,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // [TAG_KV_ROT_STORE] Q (24 heads, clip weight, tau on the full-attention layers), K (8 heads, L2) and V (8 heads,
+    // RMS, rotation blocks of 64) of Inkling 2 with its q4_0 cache; up to 256 rows run as one block, more as many
+    for (bool with_w : { false, true }) {
+        for (bool with_f : { false, true }) {
+            for (int64_t T : { 1, 2, 10, 11, 40 }) {
+                test_cases.emplace_back(new test_kv_rot_store(GGML_TYPE_F32, GGML_TYPE_I64, {128, 24, T}, 128, false, with_w, with_f));
+            }
+        }
+    }
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
+        for (ggml_type type_idx : { GGML_TYPE_I64, GGML_TYPE_I32 }) {
+            for (int64_t T : { 1, 3, 33, 50 }) {
+                test_cases.emplace_back(new test_kv_rot_store(type, type_idx, {128, 8, T}, 128, false, false, false));
+                test_cases.emplace_back(new test_kv_rot_store(type, type_idx, {128, 8, T}, 64, true, false, false));
+            }
+        }
+        test_cases.emplace_back(new test_kv_rot_store(type, GGML_TYPE_I64, {128, 8, 2}, 128, true, false, false));
+        test_cases.emplace_back(new test_kv_rot_store(type, GGML_TYPE_I64, {128, 8, 2}, 64, false, false, false));
+    }
+    // [TAG_ROT_GATE] Inkling 2's attention output (24 heads of 128, the V cache rotated in blocks of 64)
+    for (int64_t n_rot : { 64, 128 }) {
+        for (int64_t T : { 1, 2, 7, 40 }) {
+            test_cases.emplace_back(new test_rot_gate({128, 24, T}, n_rot));
+        }
+    }
     for (bool stacked : { true, false }) {
         for (int64_t T : { 1, 2, 4, 8, 9 }) {
             test_cases.emplace_back(new test_loop_ctrl_folded(2304, 64, T, stacked));
@@ -14746,6 +14951,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 2048, 2048, 1, 1025, true, type, 0,    0));
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 2048, 2048, 1, 1025, true, type, 0, 1024));
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3,  777,  300, 2, 1025, true, type, 0,  256));
+        // [TAG_FA_BIAS_VEC] Inkling's decode on the vec kernel: one slot, two slots, 8 tokens; SWA and full layers
+        for (int64_t nb : {1, 2, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 1536, nb, 1, 1025, true, type, 33));
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 4096, nb, 1, 1025, true, type, 0, 1024));
+        }
     }
 
     // sparse mask with large batch size

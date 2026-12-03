@@ -43,6 +43,7 @@
 #include "ggml-cuda/qsa.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/kv-rot-store.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
@@ -1996,6 +1997,220 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
     return 0;
 }
 
+// [RDNA-FAST] [TAG_KV_ROT_STORE] the inputs of a Hadamard-rotated KV cache, one kernel (kv-rot-store.cuh):
+//   [MUL(x, w) ->] L2_NORM [-> MUL(., f)] | RMS_NORM, then RESHAPE -> MUL_MAT(rot, GGML_HINT_SRC0_IS_HADAMARD), then
+//   for K and V RESHAPE -> [views] -> VIEW -> SET_ROWS (the store into the cache), for Q the F32 product
+// the graph puts each store right after its rotation (build_attn with k_rot/v_rot)
+static int ggml_cuda_try_fuse_kv_rot_store(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int n_nodes = cgraph->n_nodes;
+    auto node_at = [&](int j) -> ggml_tensor * {
+        return j < n_nodes ? cgraph->nodes[j] : nullptr;
+    };
+    auto computed = [](const ggml_tensor * t) {
+        return (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    };
+    // a result the fused kernel does not write: used by the next node of the chain only
+    auto used_once = [&](int j) {
+        return ggml_node_get_use_count(cgraph, j) == 1 && !(cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT);
+    };
+
+    if (ggml_cuda_info().devices[cuda_ctx->device].warp_size != WARP_SIZE) {
+        return 0;
+    }
+
+    ggml_tensor *       node = cgraph->nodes[i];
+    const ggml_tensor * w    = nullptr;
+    const ggml_tensor * f    = nullptr;
+    int                 j    = i;
+    if (node->op == GGML_OP_MUL) {
+        w = node->src[1];
+        j++;
+    }
+    ggml_tensor * nrm = node_at(j);
+    if (!nrm || (nrm->op != GGML_OP_L2_NORM && nrm->op != GGML_OP_RMS_NORM) || !computed(nrm) ||
+        (w && (nrm->op != GGML_OP_L2_NORM || nrm->src[0] != node || !computed(node) || !used_once(i)))) {
+        return 0;
+    }
+    const bool          rms = nrm->op == GGML_OP_RMS_NORM;
+    const ggml_tensor * x   = w ? node->src[0] : nrm->src[0];
+
+    int           k    = j + 1;
+    ggml_tensor * last = nrm;
+    if (!rms) {
+        ggml_tensor * m = node_at(k);
+        if (m && m->op == GGML_OP_MUL && m->src[0] == nrm && computed(m)) {
+            f    = m->src[1];
+            last = m;
+            k++;
+        }
+    }
+    for (int q = j; q < k; ++q) {
+        if (!used_once(q)) {
+            return 0;
+        }
+    }
+
+    ggml_tensor * rs_in = node_at(k);
+    if (!rs_in || rs_in->op != GGML_OP_RESHAPE || rs_in->src[0] != last || !used_once(k)) {
+        return 0;
+    }
+    const int     mm_idx = k + 1;
+    ggml_tensor * mm     = node_at(mm_idx);
+    if (!mm || mm->op != GGML_OP_MUL_MAT || mm->src[1] != rs_in || !computed(mm) || !ggml_cuda_op_mul_mat_use_fwht(mm)) {
+        return 0;
+    }
+
+    const int64_t D     = x->ne[0];
+    const int     n_rot = (int) mm->src[0]->ne[0];
+    if (!ggml_cuda_kv_rot_store_supported((int) D, n_rot, GGML_TYPE_F32) || rs_in->ne[0] != n_rot || mm->src[0]->ne[1] != n_rot) {
+        return 0;
+    }
+    if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->nb[1] % sizeof(float) != 0 || x->nb[2] % sizeof(float) != 0 ||
+        x->nb[3] % sizeof(float) != 0 || nrm->type != GGML_TYPE_F32 || !ggml_are_same_shape(x, nrm) || !ggml_is_contiguous(last)) {
+        return 0;
+    }
+    if (w && (node->type != GGML_TYPE_F32 || !ggml_are_same_shape(x, node) || w->type != GGML_TYPE_F32 || w->nb[0] != sizeof(float) ||
+              w->ne[0] != D || !ggml_cuda_inkling_bcast_to(w, x, 1))) {
+        return 0;
+    }
+    if (f && (last->type != GGML_TYPE_F32 || !ggml_are_same_shape(last, nrm) || f->type != GGML_TYPE_F32 || f->ne[0] != 1 ||
+              f->ne[1] != 1 || !ggml_cuda_inkling_bcast_to(f, nrm, 2))) {
+        return 0;
+    }
+    // the separate RMS norm of a 128-value row is the vector kernel of 32 threads only for aligned rows
+    if (rms && (!ggml_cuda_is_aligned(x, 16) || (uintptr_t) nrm->data % 16 != 0)) {
+        return 0;
+    }
+
+    auto bcast_stride = [](const ggml_tensor * t, int dim) -> int64_t {
+        return t->ne[dim] == 1 ? 0 : (int64_t) (t->nb[dim]/sizeof(float));
+    };
+
+    ggml_cuda_kv_rot_store_params p = {};
+    p.x         = (const float *) x->data;
+    p.xs1       = x->nb[1]/sizeof(float);
+    p.xs2       = x->nb[2]/sizeof(float);
+    p.xs3       = x->nb[3]/sizeof(float);
+    p.D         = (int) D;
+    p.H         = (int) x->ne[1];
+    p.T         = (int) x->ne[2];
+    p.S         = (int) x->ne[3];
+    p.rms       = rms;
+    p.eps       = ggml_get_op_params_f32(nrm, 0);
+    p.w         = w ? (const float *) w->data : nullptr;
+    p.ws1       = w ? bcast_stride(w, 1) : 0;
+    p.ws2       = w ? bcast_stride(w, 2) : 0;
+    p.ws3       = w ? bcast_stride(w, 3) : 0;
+    p.f         = f ? (const float *) f->data : nullptr;
+    p.fs2       = f ? bcast_stride(f, 2) : 0;
+    p.fs3       = f ? bcast_stride(f, 3) : 0;
+    p.n_rot     = n_rot;
+    p.rot_scale = 1 / sqrtf(n_rot);  // as ggml_cuda_op_fwht_impl
+    const int64_t n_rows = (int64_t) p.H*p.T*p.S;
+
+    // K and V: RESHAPE of the product, its 2D view [D*H, T] (other views may come between), SET_ROWS into the cache
+    ggml_tensor * rs_out = node_at(mm_idx + 1);
+    if (rs_out && rs_out->op == GGML_OP_RESHAPE && rs_out->src[0] == mm && p.S == 1 && used_once(mm_idx) &&
+        used_once(mm_idx + 1)) {
+        int vw_idx = -1;
+        int q      = mm_idx + 2;
+        for (; q < n_nodes && q <= mm_idx + 4; ++q) {
+            const ggml_tensor * t = cgraph->nodes[q];
+            if (t->op == GGML_OP_SET_ROWS || (t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE)) {
+                break;
+            }
+            if (t->src[0] == rs_out) {
+                vw_idx = q;
+            }
+        }
+        ggml_tensor * sr = node_at(q);
+        // SET_ROWS: src[0] the rows, src[1] their ids, src[2] the cache (sr is a view of it)
+        if (vw_idx >= 0 && sr && sr->op == GGML_OP_SET_ROWS && computed(sr) && sr->src[0] == cgraph->nodes[vw_idx] && used_once(vw_idx)) {
+            const ggml_tensor * vw  = cgraph->nodes[vw_idx];
+            const ggml_tensor * idx = sr->src[1];
+            if (ggml_cuda_kv_rot_store_supported((int) D, n_rot, sr->type) && sr->type != GGML_TYPE_F32 &&
+                vw->type == GGML_TYPE_F32 && vw->data == mm->data && vw->ne[0] == D*p.H && vw->ne[1] == p.T && vw->ne[2] == 1 &&
+                vw->ne[3] == 1 && vw->nb[1] == (size_t) (D*p.H)*sizeof(float) && sr->ne[0] == vw->ne[0] &&
+                (idx->type == GGML_TYPE_I32 || idx->type == GGML_TYPE_I64) && idx->ne[0] == p.T && idx->ne[1] == 1 &&
+                idx->ne[2] == 1 && idx->ne[3] == 1 && !ggml_cuda_inkling_overlap(sr, x) && (!w || !ggml_cuda_inkling_overlap(sr, w)) &&
+                (!f || !ggml_cuda_inkling_overlap(sr, f)) && !ggml_cuda_inkling_overlap(sr, idx)) {
+                p.dst_type = sr->type;
+                p.dst      = sr->data;
+                p.dst_nb1  = sr->nb[1];
+                p.idx      = idx->data;
+                p.idx_type = idx->type;
+                p.idx_s0   = idx->nb[0]/ggml_type_size(idx->type);
+                p.overlap  = false;
+                ggml_cuda_op_kv_rot_store(*cuda_ctx, p);
+                return q - i;
+            }
+        }
+    }
+
+    // Q (or a store the kernel does not take): the rotated rows into the product
+    p.dst_type = GGML_TYPE_F32;
+    p.dst      = mm->data;
+    p.overlap  = ggml_cuda_inkling_overlap(mm, x) || (w && ggml_cuda_inkling_overlap(mm, w)) || (f && ggml_cuda_inkling_overlap(mm, f));
+    if (p.overlap && n_rows > GGML_CUDA_KV_ROT_STORE_MAX_ROWS) {
+        return 0;
+    }
+    ggml_cuda_op_kv_rot_store(*cuda_ctx, p);
+    return mm_idx - i;
+}
+
+// [RDNA-FAST] [TAG_ROT_GATE] the rotation back of a rotated V cache's attention output and the sigmoid gate after it:
+//   MUL_MAT(rot, GGML_HINT_SRC0_IS_HADAMARD) -> RESHAPE -> UNARY SIGMOID (of the gate) -> MUL, one kernel (kv-rot-store.cuh)
+static int ggml_cuda_try_fuse_rot_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 3 >= cgraph->n_nodes || ggml_cuda_info().devices[cuda_ctx->device].warp_size != WARP_SIZE) {
+        return 0;
+    }
+    auto used_once = [&](int j) {
+        return ggml_node_get_use_count(cgraph, j) == 1 && !(cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT);
+    };
+    auto computed = [](const ggml_tensor * t) {
+        return (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    };
+
+    ggml_tensor * mm  = cgraph->nodes[i];
+    ggml_tensor * rs  = cgraph->nodes[i + 1];
+    ggml_tensor * sg  = cgraph->nodes[i + 2];
+    ggml_tensor * mul = cgraph->nodes[i + 3];
+    if (mm->op != GGML_OP_MUL_MAT || !ggml_cuda_op_mul_mat_use_fwht(mm) || mm->src[1]->type != GGML_TYPE_F32 ||
+        !ggml_cuda_rot_gate_supported((int) mm->src[0]->ne[0]) || mm->src[0]->ne[1] != mm->src[0]->ne[0]) {
+        return 0;
+    }
+    if (rs->op != GGML_OP_RESHAPE || rs->src[0] != mm || !used_once(i) || !used_once(i + 1)) {
+        return 0;
+    }
+    if (sg->op != GGML_OP_UNARY || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID || !computed(sg) || !used_once(i + 2) ||
+        mul->op != GGML_OP_MUL || !computed(mul) || !((mul->src[0] == sg && mul->src[1] == rs) || (mul->src[0] == rs && mul->src[1] == sg))) {
+        return 0;
+    }
+
+    const ggml_tensor * x    = mm->src[1];
+    const ggml_tensor * gate = sg->src[0];
+    const int           n_rot = (int) mm->src[0]->ne[0];
+    const int64_t       nc    = mul->ne[0];
+    const int64_t       T     = ggml_nrows(mul);
+    if (gate->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || rs->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(gate, mul) || !ggml_are_same_shape(rs, mul) || !ggml_is_contiguous_1(gate) ||
+        gate->nb[0] != sizeof(float) || !ggml_is_contiguous_1(mul) || mul->nb[0] != sizeof(float) || !ggml_is_contiguous(rs) ||
+        mul->ne[2] != 1 || mul->ne[3] != 1 || (nc*T) % n_rot != 0 || ggml_nelements(x) != nc*T) {
+        return 0;
+    }
+    // each warp reads its row of x before it writes the same places of dst, each thread reads the gate value of the place
+    // it writes: dst may be x or the gate (the SIGMOID and the MUL in place), not overlap them otherwise
+    const bool x_in_place    = x->data == mul->data && ggml_is_contiguous(mul);
+    const bool gate_in_place = gate->data == mul->data && gate->nb[1] == mul->nb[1];
+    if ((!x_in_place && ggml_cuda_inkling_overlap(x, mul)) || (!gate_in_place && ggml_cuda_inkling_overlap(gate, mul))) {
+        return 0;
+    }
+
+    ggml_cuda_op_rot_gate(*cuda_ctx, (const float *) x->data, (const float *) gate->data, (float *) mul->data, n_rot, nc, T,
+        gate->nb[1]/sizeof(float), mul->nb[1]/sizeof(float));
+    return 3;
+}
+
 static bool ggml_cuda_inkling_is_view(const ggml_tensor * t) {
     return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE ||
            t->op == GGML_OP_NONE;
@@ -2218,10 +2433,36 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    if (ggml_cuda_depth_mix_shadow_poll(cuda_ctx, cgraph, i)) {
+        // a depth mix chain under GGML_CUDA_DEPTH_MIX_SHADOW: its nodes run as separate ops, the CONCAT form still gets
+        // a shadow kernel of its own (the norm form registered the chain at its RMS_NORM)
+        if (node->op == GGML_OP_CONCAT) {
+            ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i,
+                [](const ggml_cgraph * g, int idx, int cnt, const int * outs, int n_outs) {
+                    return ggml_cuda_check_fusion_memory_ranges(g, idx, cnt, outs, n_outs);
+                });
+        }
+        return 0;
+    }
+
     // [TAG_INKLING_FUSIONS] upstream #33060: Inkling 2's loop controller (decode, up to 8 tokens: the down, gain and
     // forget products, the tanhs and the mix in two kernels) and its L2 clips (weight, norm, tau in one kernel)
     if (node->op == GGML_OP_CONCAT) {
         const int n_fused = ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
+    // [TAG_KV_ROT_STORE] the norm, Hadamard rotation and cache store of Q, K and V with a rotated cache
+    if (node->op == GGML_OP_MUL || node->op == GGML_OP_L2_NORM || node->op == GGML_OP_RMS_NORM) {
+        const int n_fused = ggml_cuda_try_fuse_kv_rot_store(cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
+    // [TAG_ROT_GATE] the rotation back of the attention output and its sigmoid gate
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int n_fused = ggml_cuda_try_fuse_rot_gate(cuda_ctx, cgraph, i);
         if (n_fused > 0) {
             return n_fused;
         }
@@ -2264,6 +2505,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }, i);
             if (n_fused > 0) {
                 return n_fused;
+            }
+            if (ggml_cuda_depth_mix_shadow_poll(cuda_ctx, cgraph, i)) {
+                return 0; // the shadow check took the chain: the RMS_NORM runs as its own op
             }
         }
     }
@@ -3355,6 +3599,23 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             i += 5;
             break;
         }
+    }
+    // [RDNA-FAST] [TAG_MMID_SCALE_DEP] an expert product with its per-expert scale (MUL_MAT_ID, RESHAPE, REPEAT, GET_ROWS,
+    // MUL) runs as one kernel that writes the MUL: the product's activations and ids stay allocated until the MUL is, or
+    // the MUL may take the place of the activations the kernel still reads (freed after the product) and the fusion falls
+    // back to four launches (Inkling's down products: about half of the layers). RX 7900 XT, Inkling 2 Mini NVFP4
+    // (2026-12-03, window d11): one-token decode 82.8 -> 83.5 t/s, the same answers
+    for (int i = 0; i + 4 < cgraph->n_nodes; ++i) {
+        ggml_tensor * mm = cgraph->nodes[i];
+        if (mm->op != GGML_OP_MUL_MAT_ID || cgraph->nodes[i + 1]->op != GGML_OP_RESHAPE || cgraph->nodes[i + 2]->op != GGML_OP_REPEAT ||
+            cgraph->nodes[i + 3]->op != GGML_OP_GET_ROWS || cgraph->nodes[i + 4]->op != GGML_OP_MUL ||
+            !ggml_cuda_get_mul_mat_id_scale(cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4], mm)) {
+            continue;
+        }
+        for (ggml_tensor * src : { mm->src[1], mm->src[2] }) {
+            params->add_alloc_dep(params->user_data, src->view_src ? src->view_src : src, cgraph->nodes[i + 4]);
+        }
+        i += 4;
     }
 {   // HC16 step 2: mark HC normalized-stream (xn) and gate tensors whose consumers all read the BF16 copies
     static const int hc16 = 2;
