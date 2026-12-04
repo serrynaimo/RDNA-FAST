@@ -482,13 +482,19 @@ struct ggml_upload_engine {
             st_wait_ring.fetch_add((uint64_t) (ue_now_ns() - t0), std::memory_order_relaxed);
             cudaEvent_t wait_ev = nullptr;
             if (need > 0) {
-                // the oldest gather that freed enough; the older ones are implied by it
-                while (dones.size() > 1 && dones[1].v >= need) {
+                // [TAG_UE_RING_WAIT] the oldest gather that freed enough: the older ones go (a later gather's event
+                // implies theirs, one stream). The v of the records only grow, so this used to stop at the first record
+                // whose successor fell short as well - one that freed too little - and the DMA overwrote ring space
+                // that gathers still queued behind the compute stream had to read (Qwen4 "3333": layer 25's experts
+                // gathered with layer 31's bytes one ring lap later, 2026-12-04). It took three or more records, which
+                // pile up while the issuer waits for slow copies (experts the swaps left outside the RAM copy)
+                while (dones.size() > 1 && dones.front().v < need) {
                     if (dones.front().ev) {
                         free_ev.push_back(dones.front().ev);
                     }
                     dones.pop_front();
                 }
+                GGML_ASSERT(dones.front().v >= need);
                 wait_ev = dones.front().ev;
             }
             uint8_t * dst = ring + jb.ring_off;
