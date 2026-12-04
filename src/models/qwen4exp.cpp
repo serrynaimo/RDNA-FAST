@@ -1207,6 +1207,16 @@ static bool qwen4exp_use_block_selection(bool blk_bias, int64_t n_stream, int64_
 
 static int64_t qwen4exp_query_strip(int64_t n_tokens, int64_t n_stream);
 
+// [TAG_QSA_PER_SEQ] blocks of one QSA input set: the compact (scalar) path of ratio 4 counts the active sequence's
+// window only, padded to the selection budget (qwen4exp_select_complete_blocks takes top_k/ratio of them); every other
+// path the whole cache's
+static int64_t qwen4exp_qsa_n_blocks(const llama_memory_hybrid_idx_context * mctx, const llama_ubatch & ubatch,
+        int64_t ratio, bool compact, int64_t top_k) {
+    const bool own = compact && ratio == 4;
+    const int64_t n_blocks = ((int64_t) mctx->qsa_n_kv_window(ubatch, own) + ratio - 1)/ratio;
+    return own ? std::max<int64_t>(n_blocks, top_k/ratio) : n_blocks;
+}
+
 // [QSA_SCORE_BOUNDS] Visible-prefix scoring (ported from 2026-09-09-sparse-prefill/qsa-score-bounds).
 // For one sequence with unique non-negative positions the indexer enumerates complete groups in increasing
 // logical block order, so a compressed column's ordinal cannot exceed its logical block number: every block
@@ -1272,7 +1282,7 @@ public:
                 params.ubatch,params.cparams,params.hparams,sparse_maskless,decode_kernel);
         const bool scalar=blocks && causal_attn && params.hparams.n_swa==0 && mctx->qsa_scalar_visibility(params.ubatch);
         // [TAG_QSA_PER_SEQ] same window rule as build_qsa_top_k
-        const int64_t n_blocks = ((int64_t) mctx->qsa_n_kv_window(params.ubatch, scalar && ratio == 4) + ratio - 1)/ratio;
+        const int64_t n_blocks = qwen4exp_qsa_n_blocks(mctx, params.ubatch, ratio, scalar, params.hparams.indexer_top_k);
 
         bool res = incremental_prefix == (ratio == 4 && mctx->qsa_prefix_matches(params.ubatch));
         res &= decode_cached == qwen4exp_qsa_decode_cached(mctx, params.ubatch, ratio, compact, n_stream);
@@ -1487,8 +1497,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     }
 
     // blocks are keyed by position, which can run ahead of the occupied cells (see qsa_n_kv_window). [TAG_QSA_PER_SEQ]
-    // the compact path reads only this sequence's blocks, so another sequence's longer history does not widen it
-    const int64_t n_blocks = ((int64_t) mctx_hyb->qsa_n_kv_window(ubatch, scalar && r == 4) + r - 1)/r;
+    // the compact path reads only this sequence's blocks, so another sequence's longer history does not widen it; the
+    // block selection was chosen on the whole cache, though, so a sequence shorter than the budget gets invisible
+    // padding blocks up to it (its metadata marks blocks past the complete ones invisible)
+    const int64_t n_blocks = qwen4exp_qsa_n_blocks(mctx_hyb, ubatch, r, scalar, hparams.indexer_top_k);
 
     if (!inp) {
         auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, blk_bias, cparams.causal_attn);
