@@ -30,8 +30,8 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 - **A choice of models, each with a tested recipe.** Swift 1.5 27B for fast,
   reliable agents with 96k tokens of context on a 20 GB card; Swift 1.5
-  Flash-Next, a 125B MoE, for the most knowledge; Inkling 2 Mini with 128k.
-  [Models](#quick-start)
+  Flash-Next, a 125B MoE, for the most knowledge; Inkling 2 Mini and Qwen4
+  35B-A3B with 128k. [Models](#quick-start)
 
 - **MoE models bigger than the card.** Expert handoff keeps the experts in
   system RAM and the ones the conversation uses most in VRAM, while the CPU
@@ -137,6 +137,7 @@ RX 7900 XT and what we learned running it.
 | **Swift 1.5 27B** IQ4_XS | Agent work: the fastest, most reliable tool calls, vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 35-55 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
+| **Qwen4 35B-A3B** IQ4_XS | Qwen's 35B MoE with vision; long documents, with the fastest long prompts here; needs 32 GB of RAM | 32.0 GB | 128k | ~85 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 
 Not sure? Start with Swift 1.5 27B: it is what the [Speed](#speed) numbers
 above measure.
