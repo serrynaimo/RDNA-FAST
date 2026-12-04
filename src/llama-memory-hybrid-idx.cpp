@@ -479,7 +479,9 @@ void llama_memory_hybrid_idx::set_input_qsa_impl(
     std::vector<int32_t>  bid_cell;
     std::vector<int32_t>  bid_slot0;
 
-    std::vector<int32_t> order;
+    // [TAG_QSA_RANK_PER_SEQ] per stream: each present sequence's cells in mrope order, and which entry is whose
+    std::vector<std::vector<int32_t>> orders;
+    std::vector<int32_t> order_of(LLAMA_MAX_SEQ, -1);
     std::vector<int32_t> rank;
 
     std::fill(dst_blk_pos, dst_blk_pos + 4*n_blocks*n_ns, 0);
@@ -581,34 +583,68 @@ void llama_memory_hybrid_idx::set_input_qsa_impl(
         group_cells();
 
         // mrope repeats one position across an image, so rank cells instead of using the position
-        if (dup && ubatch->is_pos_2d() && one_seq) {
-            order.clear();
-            order.reserve(n_kv);
+        // [TAG_QSA_RANK_PER_SEQ] each sequence is ranked on its own, the way the grouping counts every sequence from zero:
+        // with one order over the whole unified cache, an image in one slot's conversation aborted on the duplicate
+        // group member below as soon as the other slot held cells (prod 12-04, four child crashes in six minutes)
+        if (dup && ubatch->is_pos_2d()) {
+            std::fill(order_of.begin(), order_of.end(), -1);
 
-            for (int64_t j = 0; j < n_kv; ++j) {
-                if (!cells.is_empty(j)) {
-                    order.push_back((int32_t) j);
+            int32_t n_orders = 0;
+
+            for (int sq = 0; sq < LLAMA_MAX_SEQ; ++sq) {
+                if (cells.seq_pos_min(sq) >= 0) {
+                    order_of[sq] = n_orders++;
                 }
             }
 
-            // same total order the mrope causal mask uses: pos, then ext.y, then ext.x
-            std::sort(order.begin(), order.end(), [&cells](int32_t a, int32_t b) {
-                const llama_pos pa = cells.pos_get(a);
-                const llama_pos pb = cells.pos_get(b);
+            if ((int32_t) orders.size() < n_orders) {
+                orders.resize(n_orders);
+            }
 
-                if (pa != pb) {
-                    return pa < pb;
+            for (int32_t o = 0; o < n_orders; ++o) {
+                orders[o].clear();
+            }
+
+            for (int sq = 0; sq < LLAMA_MAX_SEQ; ++sq) {
+                if (order_of[sq] < 0) {
+                    continue;
                 }
 
-                const auto & ea = cells.ext_get(a);
+                auto & ord = orders[order_of[sq]];
 
-                return cells.ext_get(b).is_2d_gt(ea.x, ea.y);
-            });
+                for (int64_t j = 0; j < n_kv; ++j) {
+                    if (!cells.is_empty(j) && cells.seq_has((uint32_t) j, sq)) {
+                        ord.push_back((int32_t) j);
+                    }
+                }
+
+                // same total order the mrope causal mask uses: pos, then ext.y, then ext.x
+                std::sort(ord.begin(), ord.end(), [&cells](int32_t a, int32_t b) {
+                    const llama_pos pa = cells.pos_get(a);
+                    const llama_pos pb = cells.pos_get(b);
+
+                    if (pa != pb) {
+                        return pa < pb;
+                    }
+
+                    const auto & ea = cells.ext_get(a);
+
+                    return cells.ext_get(b).is_2d_gt(ea.x, ea.y);
+                });
+            }
 
             rank.assign(n_kv, -1);
 
-            for (int64_t k = 0; k < (int64_t) order.size(); ++k) {
-                rank[order[k]] = (int32_t) k;
+            for (int32_t o = 0; o < n_orders; ++o) {
+                const auto & ord = orders[o];
+
+                for (int64_t k = 0; k < (int64_t) ord.size(); ++k) {
+                    // a cell shared by several sequences (a whole-sequence seq_cp) is their common prefix,
+                    // so it has the same rank in each of them
+                    GGML_ASSERT((rank[ord[k]] < 0 || rank[ord[k]] == k) &&
+                        "qsa: a shared cell ranks differently in its sequences");
+                    rank[ord[k]] = (int32_t) k;
+                }
             }
 
             ranked = true;
@@ -721,12 +757,17 @@ void llama_memory_hybrid_idx::set_input_qsa_impl(
                 const llama_pos qy = ubatch->pos[i + n_tokens];
                 const llama_pos qx = ubatch->pos[i + n_tokens*2];
 
+                // the query counts within its own sequence, as its cells were ranked
+                static const std::vector<int32_t> no_cells;
+                const auto & ord = seq_id >= 0 && seq_id < LLAMA_MAX_SEQ && order_of[seq_id] >= 0 ?
+                    orders[order_of[seq_id]] : no_cells;
+
                 int64_t lo = 0;
-                int64_t hi = (int64_t) order.size();
+                int64_t hi = (int64_t) ord.size();
 
                 while (lo < hi) {
                     const int64_t   mid = (lo + hi)/2;
-                    const int32_t   c   = order[mid];
+                    const int32_t   c   = ord[mid];
                     const llama_pos pc  = cells.pos_get(c);
 
                     if (pc < qt || (pc == qt && !cells.ext_get(c).is_2d_gt(qx, qy))) {
