@@ -14982,9 +14982,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 32768, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2048));
     // [TAG_QSA_CAPS] the QSA kernels themselves (selected cells in src[5]; the cases above only set the n_kv_max hint):
-    // Qwen4-27B (24 query heads on 4 KV heads, GQA 6) and Flash-Next (24 on 2, GQA 12), head 256, budget 2048 + tail
-    for (int64_t gqa : {6, 12}) {
-        const int64_t n_head_kv = 24/gqa;
+    // Qwen4-27B (24 query heads on 4 KV heads, GQA 6), Qwen4-35B-A3B (16 on 2, GQA 8) and Flash-Next (24 on 2, GQA 12),
+    // head 256, budget 2048 + tail
+    for (int64_t gqa : {6, 8, 12}) {
+        const int64_t n_head_kv = gqa == 8 ? 2 : 24/gqa;
         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
             for (int64_t kv : {8192, 32768, 131072}) {
                 for (int64_t n_q : {1, 2, 4, 8}) {      // decode kernel
@@ -14994,7 +14995,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_flash_attn_ext_qsa(gqa, n_head_kv, kv, n_q, 2048, type));
                 }
             }
-            // a last group of queries that is not full (131 = 32*4 + 3 = 16*8 + 3)
+            // a last group of queries that is not full (131 = 32*4 + 3 = 21*6 + 5 = 16*8 + 3)
             test_cases.emplace_back(new test_flash_attn_ext_qsa(gqa, n_head_kv, 8192, 131, 2048, type));
             // prompt kernel without the mask, as production runs it: every query selects every cell
             for (int64_t n_q : {128, 512}) {

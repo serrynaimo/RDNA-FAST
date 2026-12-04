@@ -56,14 +56,15 @@ __global__ __launch_bounds__(256) void qsa3_rows_kernel(
     if (tid == 0) { sflag[q] = unsorted; }
 }
 
-// kernel B: one workgroup (128 lanes) per group of G queries (4 for GQA 12, 8 for GQA 6: either way 48 rows = 3 WMMA
-// tiles). Lane = key sub-range; the range boundaries are the quantiles of the first non-empty row (block aligned), so
+// kernel B: one workgroup (128 lanes) per group of G queries (4 for GQA 12, 6 for GQA 8, 8 for GQA 6: always 48 rows =
+// 3 WMMA tiles). Lane = key sub-range; the range boundaries are the quantiles of the first non-empty row (block aligned), so
 // the work per lane is balanced for the real (sorted, similar) rows. Each lane merges the G sorted rows inside its range:
 // pass 1 counts, block-wide prefix sum, pass 2 writes. A union entry is a 4-key block and a mask of G queries x 4 cells
-// (16 bits for G = 4, 32 bits for G = 8). A cell listed twice in a row counts once (it used to re-open its block when it
-// followed a whole block, attending to that cell twice; top-k rows never repeat a cell, test rows do).
+// (16 bits for G = 4, 32 bits for G = 6 and 8, of which G = 6 uses 24). A cell listed twice in a row counts once (it used
+// to re-open its block when it followed a whole block, attending to that cell twice; top-k rows never repeat a cell, test
+// rows do).
 // STAGE copies the rows into LDS first (4 rows of up to 2560 keys = 40 KB). 8 rows of a 2048-token budget (2051 with the
-// tail) need 64.1 KB, more than the 64 KB a gfx11 workgroup may allocate, so G = 8 reads them in place: ids rows that are
+// tail) need 64.1 KB, more than the 64 KB a gfx11 workgroup may allocate, so G = 6 and 8 read them in place: ids rows that are
 // already sorted (sflag 0) are validity-transformed on the fly by qsa3_get, and inside [0, cnt) such a row holds valid
 // keys only (the transformed row is non-decreasing, so its sentinels are all at the end), which the merge loops read raw.
 #define QSA3_MERGE_LANES 128
@@ -78,7 +79,7 @@ __global__ __launch_bounds__(QSA3_MERGE_LANES) void qsa3_merge_kernel(
         const int * __restrict__ ids, const size_t i1, const int n_q, const int ns, const int nk,
         const int * __restrict__ srow, const int * __restrict__ sflag,
         uint16_t * __restrict__ ublk, qsa3_mask_t<G> * __restrict__ umask, int * __restrict__ ucount, const int cap) {
-    static_assert(G == 4 || G == 8, "4 or 8 queries per group");
+    static_assert(G == 4 || G == 6 || G == 8, "4, 6 or 8 queries per group");
     extern __shared__ __align__(16) int rows_s[];
     __shared__ __align__(16) int scan_s[QSA3_MERGE_LANES];
     const int lane = threadIdx.x;
@@ -229,7 +230,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
         const int * __restrict__ ucount, float * __restrict__ out, const qsa3_layout s) {
     static_assert(G * GQA == 48, "G queries x GQA heads must fill 3 WMMA tiles of 16 rows");
     constexpr bool quant = T != GGML_TYPE_F16;
-    constexpr int NM = G / 2;   // mask dwords per chunk of 4 union blocks
+    constexpr int NM = G == 4 ? 2 : 4;   // mask dwords per chunk of 4 union blocks (16-bit masks for G = 4, 32-bit else)
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, r = lane & 15, hi = lane >> 4;
     const int odd = __builtin_amdgcn_readfirstlane(w) & 1;
     const int g = blockIdx.x, kvh = blockIdx.y;
@@ -488,13 +489,14 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
 // [TAG_QSA_CAPS] The QSA kernels for one attention shape on a device with compute capability cc. Both need gfx11 wave32
 // WMMA (RDNA3 gfx1100..1103 and RDNA3.5 gfx1150..1153; RDNA4's gfx12 WMMA has another fragment layout), head size 256
 // and K, V of one type: f16, or q8_0 / q4_0 read from the cache in place. Decode takes any GQA (WMMA up to 16 query heads
-// per KV head, scalar beyond); the prompt kernel fills its 48 rows with 4 queries x 12 heads or 8 queries x 6 heads.
+// per KV head, scalar beyond); the prompt kernel fills its 48 rows with 4 queries x 12 heads, 6 queries x 8 heads
+// (Qwen4-35B-A3B: 16 query heads on 2 KV heads) or 8 queries x 6 heads.
 uint32_t ggml_cuda_qsa_caps(const int cc, const int64_t head_size, const int64_t gqa, const ggml_type type_k, const ggml_type type_v) {
     if (!GGML_CUDA_CC_IS_RDNA3(cc) || head_size != 256 || gqa < 1 || type_k != type_v || !qsa_kv_type_supported(type_k)) {
         return 0;
     }
     uint32_t caps = GGML_CUDA_QSA_DECODE;
-    if (gqa == 12 || gqa == 6) {
+    if (gqa == 12 || gqa == 8 || gqa == 6) {
         caps |= GGML_CUDA_QSA_PROMPT;
     }
     return caps;
@@ -582,6 +584,8 @@ void ggml_cuda_flash_attn_ext_qsa(ggml_backend_cuda_context & ctx, ggml_tensor *
     const int gqa = (int) (dst->src[0]->ne[2] / dst->src[1]->ne[2]);
     if (gqa == 12) {
         qsa3_launch_type<4, 12>(ctx, dst);
+    } else if (gqa == 8) {
+        qsa3_launch_type<6, 8>(ctx, dst);
     } else {
         GGML_ASSERT(gqa == 6);
         qsa3_launch_type<8, 6>(ctx, dst);
