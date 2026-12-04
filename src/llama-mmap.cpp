@@ -1176,7 +1176,12 @@ bool llama_file_copy(const std::string & src, const std::string & dst, std::stri
 
 #if defined(_WIN32)
 // ROCmFPX [TAG_PLE_DIRECT_WIN] llama_lazy_reader's file access (llama-lazy-reader.h): a handle of its own (random
-// access: no read-ahead for the scattered rows) and positioned reads, safe from several threads at once
+// access: no read-ahead for the scattered rows) and positioned reads from several threads at once.
+// [TAG_PLE_OVERLAPPED] The handle is opened for overlapped I/O: Windows serializes every request on a handle opened
+// for synchronous I/O (the I/O manager holds the file object's lock for the whole read), so the reader's worker threads
+// used to wait for each other and the SSD saw one read at a time (48 threads: 8.7k reads/s, one thread alone 10.2k;
+// Qwen4's cold prompts were capped near 540 tokens/s at 16 rows a token). Each thread waits on an event of its own;
+// reads the page cache holds still complete at once.
 intptr_t llama_lazy_open(const char * path) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
     if (n <= 0) {
@@ -1185,19 +1190,77 @@ intptr_t llama_lazy_open(const char * path) {
     std::wstring w((size_t) n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path, -1, &w[0], n);
     HANDLE h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED, nullptr);
     return h == INVALID_HANDLE_VALUE ? -1 : (intptr_t) h;
 }
 
+namespace {
+struct llama_lazy_read_event {
+    HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~llama_lazy_read_event() { if (h) { CloseHandle(h); } }
+};
+}
+
 int64_t llama_lazy_pread(intptr_t fd, void * buf, size_t n, size_t off) {
+    thread_local llama_lazy_read_event ev;
+    if (!ev.h) {
+        return -1;
+    }
     OVERLAPPED ov = {};
     ov.Offset     = (DWORD) (off & 0xFFFFFFFFu);
     ov.OffsetHigh = (DWORD) ((uint64_t) off >> 32);
+    ov.hEvent     = ev.h;
     DWORD got = 0;
     if (!ReadFile((HANDLE) fd, buf, (DWORD) n, &got, &ov)) {
-        return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            if (GetOverlappedResult((HANDLE) fd, &ov, &got, TRUE)) {
+                return (int64_t) got;
+            }
+            err = GetLastError();
+        }
+        return err == ERROR_HANDLE_EOF ? 0 : -1;
     }
     return (int64_t) got;
+}
+
+// n reads of `size` bytes each, all in flight at once from this thread (a token's 16 n-gram rows reach the SSD together
+// instead of one after the other); waits for every one it started, so the buffers outlive the reads. False if any
+// read failed or came back short.
+bool llama_lazy_pread_batch(intptr_t fd, int n, void * const * bufs, size_t size, const size_t * offs) {
+    thread_local std::vector<std::unique_ptr<llama_lazy_read_event>> evs;
+    while ((int) evs.size() < n) {
+        evs.push_back(std::make_unique<llama_lazy_read_event>());
+        if (!evs.back()->h) {
+            evs.pop_back();
+            return false;
+        }
+    }
+    std::vector<OVERLAPPED> ovs((size_t) n);
+    std::vector<uint8_t>    pending((size_t) n, 0);
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        OVERLAPPED & ov = ovs[(size_t) i];
+        ov = {};
+        ov.Offset     = (DWORD) (offs[i] & 0xFFFFFFFFu);
+        ov.OffsetHigh = (DWORD) ((uint64_t) offs[i] >> 32);
+        ov.hEvent     = evs[(size_t) i]->h;
+        DWORD got = 0;
+        if (ReadFile((HANDLE) fd, bufs[i], (DWORD) size, &got, &ov)) {
+            ok = ok && got == size;
+        } else if (GetLastError() == ERROR_IO_PENDING) {
+            pending[(size_t) i] = 1;
+        } else {
+            ok = false;
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        if (pending[(size_t) i]) {
+            DWORD got = 0;
+            ok = GetOverlappedResult((HANDLE) fd, &ovs[(size_t) i], &got, TRUE) && got == size && ok;
+        }
+    }
+    return ok;
 }
 
 void llama_lazy_close(intptr_t fd) {
