@@ -1268,7 +1268,11 @@ public:
 
         const int64_t n_kv     = idx->get_n_kv();
         const int64_t n_stream = mctx->get_n_stream();
-        const int64_t n_blocks = ((int64_t) mctx->qsa_n_kv_window() + ratio - 1)/ratio;
+        const bool blocks=qwen4exp_use_block_selection(blk_bias,n_stream,ratio,n_kv,
+                params.ubatch,params.cparams,params.hparams,sparse_maskless,decode_kernel);
+        const bool scalar=blocks && causal_attn && params.hparams.n_swa==0 && mctx->qsa_scalar_visibility(params.ubatch);
+        // [TAG_QSA_PER_SEQ] same window rule as build_qsa_top_k
+        const int64_t n_blocks = ((int64_t) mctx->qsa_n_kv_window(params.ubatch, scalar && ratio == 4) + ratio - 1)/ratio;
 
         bool res = incremental_prefix == (ratio == 4 && mctx->qsa_prefix_matches(params.ubatch));
         res &= decode_cached == qwen4exp_qsa_decode_cached(mctx, params.ubatch, ratio, compact, n_stream);
@@ -1282,9 +1286,6 @@ public:
         res &= blk_pos->ne[0]   == 4*n_blocks*n_stream;
         res &= bias->ne[0] == (compact ? n_blocks+params.ubatch.n_tokens : (blk_bias ? n_blocks : n_kv));
         res &= compact || bias->ne[1] == params.ubatch.n_tokens/n_stream;
-        const bool blocks=qwen4exp_use_block_selection(blk_bias,n_stream,ratio,n_kv,
-                params.ubatch,params.cparams,params.hparams,sparse_maskless,decode_kernel);
-        const bool scalar=blocks && causal_attn && params.hparams.n_swa==0 && mctx->qsa_scalar_visibility(params.ubatch);
         res &= (tail_idxs != nullptr) == scalar;
         res &= compact == scalar;
         res &= maskless == scalar;
@@ -1355,9 +1356,9 @@ class llm_graph_input_qsa_cache : public llm_graph_input_i {
 public:
     llm_graph_input_qsa_cache(const llama_memory_hybrid_idx_context * mctx, int il, bool fast) :
         mctx(mctx), il(il), fast(fast) {}
-    void set_input(const llama_ubatch *) override {
-        if (fast) { mctx->qsa_fill_updates(members, positions, rows); }
-        mctx->qsa_commit(il);
+    void set_input(const llama_ubatch * ubatch) override {
+        if (fast) { mctx->qsa_fill_updates(members, positions, rows, *ubatch); }
+        mctx->qsa_commit(il, *ubatch);
     }
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
@@ -1452,9 +1453,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
     GGML_ASSERT(r > 0);
 
-    // blocks are keyed by position, which can run ahead of the occupied cells (see qsa_n_kv_window)
-    const int64_t n_blocks = ((int64_t) mctx_hyb->qsa_n_kv_window() + r - 1)/r;
-
     // build_attn_qsa and the KQ mask need the tokens to divide evenly across the streams
     const int64_t n_stream = mctx_hyb->get_n_stream();
     GGML_ASSERT(n_tokens % n_stream == 0);
@@ -1472,25 +1470,35 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     llm_graph_input_qsa * inp = nullptr;
 
     const auto it = qsa_inps.find((uint32_t) r);
+    bool sparse_maskless = true;
+    bool decode_kernel   = false;
+    bool scalar          = false;
     if (it != qsa_inps.end()) {
-        inp = it->second;
+        inp    = it->second;
+        scalar = inp->compact;
     } else {
+        for (int32_t jl = 0; jl < (int32_t) hparams.n_layer() && sparse_maskless; ++jl) {
+            sparse_maskless = qwen4exp_dev_sparse_maskless(model.dev_layer(jl));
+        }
+        const auto * kv_attn = mctx_hyb->get_attn();
+        decode_kernel = kv_attn != nullptr && qwen4exp_qsa_decode_kernel(model, hparams, kv_attn->type_k(), kv_attn->type_v());
+        scalar = qwen4exp_use_block_selection(blk_bias,n_stream,r,n_kv,ubatch,cparams,hparams,sparse_maskless,decode_kernel) &&
+            cparams.causal_attn && hparams.n_swa==0 && mctx_hyb->qsa_scalar_visibility(ubatch);
+    }
+
+    // blocks are keyed by position, which can run ahead of the occupied cells (see qsa_n_kv_window). [TAG_QSA_PER_SEQ]
+    // the compact path reads only this sequence's blocks, so another sequence's longer history does not widen it
+    const int64_t n_blocks = ((int64_t) mctx_hyb->qsa_n_kv_window(ubatch, scalar && r == 4) + r - 1)/r;
+
+    if (!inp) {
         auto qsa = std::make_unique<llm_graph_input_qsa>(mctx_hyb, (uint32_t) r, blk_bias, cparams.causal_attn);
 
         qsa->k_idxs    = mctx_idx->build_input_k_idxs(ctx0, ubatch);
         qsa->cell_blk  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, n_stream);
         qsa->blk_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, r*n_blocks, n_stream);
         qsa->blk_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_blocks*n_stream);
-        bool sparse_maskless = true;
-        for (int32_t jl = 0; jl < (int32_t) hparams.n_layer() && sparse_maskless; ++jl) {
-            sparse_maskless = qwen4exp_dev_sparse_maskless(model.dev_layer(jl));
-        }
         qsa->sparse_maskless = sparse_maskless;
-        const auto * kv_attn = mctx_hyb->get_attn();
-        qsa->decode_kernel = kv_attn != nullptr && qwen4exp_qsa_decode_kernel(model, hparams, kv_attn->type_k(), kv_attn->type_v());
-        const bool scalar = qwen4exp_use_block_selection(blk_bias,n_stream,r,n_kv,ubatch,cparams,hparams,sparse_maskless,
-                qsa->decode_kernel) &&
-            cparams.causal_attn && hparams.n_swa==0 && mctx_hyb->qsa_scalar_visibility(ubatch);
+        qsa->decode_kernel   = decode_kernel;
         qsa->incremental_prefix = r == 4 && mctx_hyb->qsa_prefix_matches(ubatch);
         qsa->compact = scalar;
         qsa->decode_cached = qwen4exp_qsa_decode_cached(mctx_hyb, ubatch, (uint32_t) r, scalar, n_stream);
@@ -1532,7 +1540,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
 
     ggml_tensor * cached = r == 4 && (inp->compact || inp->decode_cached) && mctx_hyb->qsa_prefix_matches(ubatch)
-            ? mctx_hyb->qsa_cache(ctx0, il) : nullptr;
+            ? mctx_hyb->qsa_cache(ctx0, il, n_blocks) : nullptr;
     const bool fast_cache = cached && mctx_hyb->qsa_fast(il, ubatch);
     const int64_t prep_blocks = fast_cache ? (n_tokens+3)/4+1 : n_blocks;
     ggml_tensor * member_rows = inp->blk_cells;

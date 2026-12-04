@@ -126,22 +126,34 @@ public:
                              const llama_ubatch * ubatch, uint32_t ratio) const;
 
     void qsa_apply(const llama_ubatch & ubatch, const llama_kv_cache::slot_info & slots);
-    void qsa_invalidate();
+    // seq < 0: every sequence
+    void qsa_invalidate(llama_seq_id seq = -1);
     bool qsa_prefix_matches(const llama_ubatch & ubatch) const;
     bool qsa_fast(int il, const llama_ubatch & ubatch) const;
     // the cell-expanded (decode-sized) scorer addresses blocks by set_input_qsa_impl's ids, which equal the prefix's
     // logical blocks (position/ratio) only while the indexer cache holds exactly the prefix sequence's cells
     bool qsa_decode_cacheable(const llama_ubatch & ubatch) const;
+    // positions the blocks of ubatch's sequence span when its prefix matches (rounded up to 256), else 0
+    uint32_t qsa_prefix_window(const llama_ubatch & ubatch) const;
     ggml_tensor * qsa_cache(ggml_context * ctx, int il, int64_t blocks) const;
-    void qsa_fill_updates(ggml_tensor * members, ggml_tensor * positions, ggml_tensor * rows) const;
-    void qsa_commit(int il) const;
+    void qsa_fill_updates(ggml_tensor * members, ggml_tensor * positions, ggml_tensor * rows, const llama_ubatch & ubatch) const;
+    void qsa_commit(int il, const llama_ubatch & ubatch) const;
 
 private:
     bool incremental_qsa = false;
-    bool qsa_recover_pending = false;
     bool qsa_recover(llama_seq_id seq);
-    qsa_prefix_state qsa_prefix;
-    mutable std::vector<int64_t> qsa_ready;
+    // [TAG_QSA_PER_SEQ] one prefix state per sequence: with one shared state the second slot of a unified pool
+    // invalidated the first slot's prefix at every ubatch and could never recover one of its own (recovery wanted every
+    // used cell to be its own), so both slots fell back to the O(n_kv) host grouping and a full GPU re-pool per token.
+    // The pooled-key cache (qsa_keys) holds one sequence's blocks at a time, qsa_owner's; a graph for another sequence
+    // is not "fast", re-pools all of its blocks into it and takes it over at qsa_commit.
+    uint32_t qsa_kv_size = 0;
+    std::vector<qsa_prefix_state> qsa_prefixes;     // by sequence id, sized on first use
+    std::vector<uint8_t> qsa_recover_pending;       // by sequence id
+    mutable llama_seq_id qsa_owner = -1;
+    mutable std::vector<int64_t> qsa_ready;         // per layer: complete blocks of qsa_owner in qsa_keys
+    qsa_prefix_state * qsa_seq(llama_seq_id seq);   // nullptr for ids out of range
+    const qsa_prefix_state * qsa_prefix_of(const llama_ubatch & ubatch) const; // ubatch's sequence's, nullptr if none
     std::vector<ggml_tensor *> qsa_keys;
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> qsa_buffers;
     bool qsa_metadata(ggml_tensor * cells, ggml_tensor * positions, ggml_tensor * bias,
@@ -233,11 +245,17 @@ public:
     // run ahead of its cells (an MTP draft never receives the image cells an M-RoPE image pins to one position)
     // has blocks past that view. Never below get_n_kv(), padded like it so graph reuse keeps its cadence.
     uint32_t qsa_n_kv_window() const;
-    ggml_tensor * qsa_cache(ggml_context * ctx, int il) const {
-        return mem ? mem->qsa_cache(ctx, il, (qsa_n_kv_window()+3)/4) : nullptr;
+    // [TAG_QSA_PER_SEQ] the window of the compact block-selection path: only ubatch's own sequence's blocks are scored
+    // there (its prefix lists their cells), so another slot's longer history must not widen the top-k
+    uint32_t qsa_n_kv_window(const llama_ubatch & u, bool compact) const {
+        const uint32_t own = compact && mem ? mem->qsa_prefix_window(u) : 0;
+        return own > 0 ? own : qsa_n_kv_window();
     }
-    void qsa_fill_updates(ggml_tensor * c, ggml_tensor * p, ggml_tensor * r) const { mem->qsa_fill_updates(c,p,r); }
-    void qsa_commit(int il) const { mem->qsa_commit(il); }
+    ggml_tensor * qsa_cache(ggml_context * ctx, int il, int64_t blocks) const {
+        return mem ? mem->qsa_cache(ctx, il, blocks) : nullptr;
+    }
+    void qsa_fill_updates(ggml_tensor * c, ggml_tensor * p, ggml_tensor * r, const llama_ubatch & u) const { mem->qsa_fill_updates(c,p,r,u); }
+    void qsa_commit(int il, const llama_ubatch & u) const { mem->qsa_commit(il, u); }
 
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
