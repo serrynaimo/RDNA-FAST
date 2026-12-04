@@ -45,7 +45,7 @@ the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 ## Speed
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, greedy answers, build 13879, 4 December 2026: the command
-above without `--cache-disk` and `--spec-type`.
+above without `--cache-disk`, and without `--spec-type` except in the drafting rows.
 
 | | |
 | --- | ---: |
@@ -54,6 +54,8 @@ above without `--cache-disk` and `--spec-type`.
 | 93k-token prompt | 1,639 t/s |
 | Answers | 79.2 t/s |
 | Answers after a 15k-token prompt, the other slot holding a conversation | 76.6 t/s |
+| Answers that copy text from the context, with n-gram drafting | 201 t/s |
+| Answers that copy code from the context, with n-gram drafting | 184 t/s |
 | Two requests at once | 129 t/s together |
 | VRAM | 18.5 GB, plus 0.75 GB of pinned upload buffers in shared memory; nothing spilled |
 
@@ -75,9 +77,8 @@ above without `--cache-disk` and `--spec-type`.
   the other slot held a conversation, against 74-78 alone. Each slot now keeps its own, and that answer runs at 83 t/s.
 - **N-gram drafting, not MTP.** Qwen4's MTP head made answers 23% slower: its 4-token verify batches route to experts
   the VRAM cache misses, so each pass waits for the CPU. `--spec-type ngram-map-k4v` drafts from the context where the
-  answer repeats it; with the UD-IQ4_XS, copied text went from 99 to 219 t/s, copied code from 87 to 211 and a summary
-  after a 15k-token prompt from 85 to 168.
-  Other answers get no drafts and lose nothing.
+  answer repeats it: copied text went from 90 to 201 t/s and copied code from 78 to 184. Answers that repeat nothing
+  get no drafts.
 - **UD-Q4_K_M is the closest to BF16, and still fast.** Against the BF16 on our agent text (8 x 2,048 tokens), the
   mean KL divergence is 0.044 for UD-Q4_K_M, 0.054 for UD-IQ4_NL, 0.066 for UD-IQ4_XS and 0.090 for ggml-org's
   Q4_K_M, the GGUF Qwen's announcement links (the same top token 90.2%, 89.0%, 87.9% and 86.4% of the time).
