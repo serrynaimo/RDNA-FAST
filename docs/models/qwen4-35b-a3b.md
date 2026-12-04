@@ -82,8 +82,10 @@ RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, greedy answers, 4 Decembe
 - **UD-IQ4_XS is the fastest 4-bit quant here.** On the same build, Unsloth's UD-IQ4_NL ran prompts 16-27% slower and
   answers 3% slower; ggml-org's Q4_K_M (the GGUF Qwen's announcement links) ran prompts 18-30% slower and answers 7%
   slower. Bigger experts leave more of them to the CPU: 81% of UD-IQ4_XS's fit in VRAM, 76% of UD-IQ4_NL's, 72% of
-  the Q4_K_M's. Unsloth's own KL divergence against BF16 puts UD-IQ4_XS at 0.053, UD-IQ4_NL at 0.047 and UD-Q4_K_M at
-  0.039.
+  the Q4_K_M's. Against the BF16 on our agent text (8 x 2,048 tokens), the mean KL divergence is 0.044 for UD-Q4_K_M,
+  0.054 for UD-IQ4_NL, 0.066 for UD-IQ4_XS and 0.090 for ggml-org's Q4_K_M (the same top token 90.2%, 89.0%, 87.9%
+  and 86.4% of the time): UD-IQ4_XS is faster and closer to BF16 than ggml-org's Q4_K_M, and the slower UD quants are
+  closer still. RadixArk's calibrated NVFP4 experts spliced into the UD-IQ4_XS scored 0.071, no better.
 - **A race in the expert uploads, fixed.** Long prompts sometimes answered "3333…" after the cache's first swaps: the
   upload engine could reuse ring space that a queued copy had not read yet, once several copies waited behind slow
   reads. RDNA-FAST now waits for the copy that frees the space. Inkling 2 Mini and Swift 1.5 Flash-Next use the same
