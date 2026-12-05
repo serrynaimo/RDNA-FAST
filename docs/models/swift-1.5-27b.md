@@ -44,16 +44,31 @@ Every flag and variable is explained in [FLAGS.md](../FLAGS.md).
 
 ## Speed
 
-RX 7900 XT 20 GB, ROCm 10.2, the command above, 3 December 2026 (v1.1.0). Details and the comparison with LM Studio:
-[README](../../README.md#speed).
+RX 7900 XT 20 GB, ROCm 10.2, the command above, 3 December 2026 (v1.1.0), the session of the README's
+[Speed](../../README.md#speed) section, best of four runs. LM Studio ran the same IQ4_XS at `-c 98304` on its ROCm
+llama.cpp runtime 2.69.0 with MTP drafting, flash attention, a q4_0 KV cache, two sessions and batch 2048 / 1024, best
+of two runs.
 
 | | |
 | --- | ---: |
 | Two-agent session (4k to 41k tokens, 14 requests) | 88 s (LM Studio: 130 s) |
-| Prompts at 4k / 17k / 41k depth | 1,052 / 926 / 725 t/s |
-| Answers at 4k / 17k / 41k depth | 75.3 / 73.3 / 71.1 t/s |
+| Prompts at 4k / 17k / 41k depth | 1,052 / 926 / 725 t/s (LM Studio: 738 / 705 / 543) |
+| Answers at 4k / 17k / 41k depth | 75.3 / 73.3 / 71.1 t/s (LM Studio: 48.6 / 56.1 / 49.2) |
 | Code edit that copies the prompt | 322 t/s |
 | Answers, prose / code (peak) | 67.9 / 104.1 t/s |
+
+The same session with each quant we tested:
+
+| quant | size | session | session, LM Studio | prompts t/s at 4k / 17k / 41k | answers t/s at 4k / 17k / 41k | code edit t/s |
+|---|---:|---:|---:|---:|---:|---:|
+| [Q4_K_M](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27B-GGUF/blob/main/Swift-1.5-Qwen3.8-27B-Q4_K_M.gguf)\* | 17.4 GB | 146.8 s | 1,211 s (spill) | 408 / 548 / 431 | 50.6 / 50.8 / 48.2 | 238 |
+| [Q4_K_S](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27B-GGUF/blob/main/Swift-1.5-Qwen3.8-27B-Q4_K_S.gguf) | 16.4 GB | 112.6 s | 1,139 s (spill) | 889 / 769 / 616 | 49.2 / 51.7 / 48.8 | 247 |
+| [IQ4_XS](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27B-GGUF/blob/main/Swift-1.5-Qwen3.8-27B-IQ4_XS.gguf) | 15.5 GB | 87.9 s | 130.1 s | 1,052 / 926 / 725 | 75.3 / 73.3 / 71.1 | 322 |
+
+<sub>\* At 64k (`-c 65536`) and `-ub 512`: the smaller context and prompt batches keep Q4_K_M's spill into system RAM
+down while staying above Hermes' 64,000-token minimum. The other quants ran at 96k with `-ub 1024`, IQ4_XS at `-ub 2048`
+since. The better of two runs (IQ4_XS: best of four runs of v1.1.0, Q4_K_M: one). LM Studio's Q4_K_S and Q4_K_M (runtime
+2.64.0) sit at the edge of the card's memory and read every prompt again in full.</sub>
 
 ## What we learned
 

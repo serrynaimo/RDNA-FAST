@@ -60,6 +60,9 @@ above without `--cache-disk`, and without `--spec-type` except in the drafting r
 | Two requests at once | 129 t/s together |
 | VRAM | 18.5 GB, plus 0.75 GB of pinned upload buffers in shared memory; nothing spilled |
 
+With the SSD cache and n-gram drafting on, as in the command, the two-agent session of the README's
+[Speed](../../README.md#speed) section takes 64 s; LM Studio takes 114 s with the same file.
+
 ## What we learned
 
 - **Expert handoff makes 128k fit.** Without its n-gram table the UD-Q4_K_M holds 23.7 GB of weights, more than the
