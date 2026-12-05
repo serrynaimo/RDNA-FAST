@@ -33,11 +33,14 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
         auto content_until_tool = p.literal("all\n") + p.content(p.until(">>>"));
         auto content_until_end  = p.literal("all\n") + p.content(p.rest());
         auto generation_prompt  = p.literal("<|start_header_id|>assistant<|end_header_id|>\n\n>>>");
+        // A model that skips the recipient (plain text right after ">>>") answers with content, as the regex parser
+        // before the PEG port read it, instead of failing the request
+        auto content_no_recipient = p.content(p.rest());
 
         // If no tools or tool_choice is NONE, just parse content
         if (!has_tools || inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE) {
             // When no tools, just match the prefix and capture everything after
-            return generation_prompt + content_until_end + p.end();
+            return generation_prompt + p.choice({ content_until_end, content_no_recipient }) + p.end();
         }
 
         // Build tool call parsers for each available function
@@ -68,10 +71,10 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
                 ret = p.choice({ content_until_tool + tool_choice, tools_only }) + p.end();
             }
         } else if (inputs.parallel_tool_calls) {
-            ret = p.choice({ content_and_tools, content_only, tools_only }) + p.end();
+            ret = p.choice({ content_and_tools, content_only, tools_only, content_no_recipient }) + p.end();
         } else {
             auto content_and_tool = content_until_tool + tool_choice;
-            ret = p.choice({ content_and_tool, content_only, tool_choice }) + p.end();
+            ret = p.choice({ content_and_tool, content_only, tool_choice, content_no_recipient }) + p.end();
         }
         return generation_prompt + ret;
     });

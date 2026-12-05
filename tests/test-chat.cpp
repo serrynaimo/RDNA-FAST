@@ -7203,6 +7203,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reconstruction()
             .expect_rules({ "tool-0" })
             .run();
+        // no recipient after ">>>" (a model that ignores the format): content, not a parse error. With tools on auto
+        // the same fallback applies (the lazy grammar sees only generated text, so its ">>>(?!all)" trigger does not
+        // fire on the prompt's ">>>"), but this tester matches triggers against the generation prompt too: covered by
+        // the server test test_completion_without_tool_call_slow instead
+        tst.test("Hello, world!\nWhat's up?").expect(message_assist).run();
+        tst.test("Hello, world!\nWhat's up?")
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .expect(message_assist)
+            .run();
 
         // Continuation tests
         tst.test("world!\nWhat's up?")
