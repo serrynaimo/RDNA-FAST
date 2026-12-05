@@ -354,37 +354,24 @@ Each flag also reads `LLAMA_ARG_CACHE_DISK[_...]` from the environment.
 
 ## Request priority
 
-Every request can carry `"priority"` in its body, so the agent you are talking
-to does not wait behind background work. A request without it is `default`.
+Add `"priority"` to a request so the agent you talk to never waits behind
+background work. It works with every model and needs no server setting; a
+request without it is `default`.
 
 | `"priority"` | waiting for a slot | while it runs |
 |---|---|---|
-| `low` | behind everything else | always leaves one slot free: it starts only while another slot stays idle (with one slot it simply waits its turn) |
-| `default` | ahead of `low` | shares the card with whatever else runs |
-| `high` | ahead of `default` and `low` | shares the card with whatever else runs |
-| `xhigh` | at the front | requests of a lower level are held until it is done |
+| `low` | last | leaves one slot free for the others |
+| `default` | after `high` and `xhigh` | shares the GPU |
+| `high` | after `xhigh` | shares the GPU |
+| `xhigh` | first | pauses everything below it until it is done |
 
-A held request keeps its slot, its context and its connection. If it is
-generating it still joins one pass every 2 s (`--priority-trickle-ms`, shared
-by all held requests, `0` = none), so its client keeps seeing progress; if it
-is still reading its prompt it waits. Nothing is cancelled or restarted, with
-one exception: when a waiting `xhigh` request needs the room of a running `low`
-one in the shared KV pool, the `low` one ends at its next token with a truncated
-answer. With
-`LLAMA_MAX_QUEUED`, waiting requests of a lower level do not count against a
-new one.
+A paused request is not cancelled: it keeps its connection, still moves on
+every 2 seconds, and continues at full speed afterwards. Leaving a slot free
+and pausing need two or more slots; with one slot, requests simply queue in
+priority order.
 
-On the RX 7900 XT with the 27B model, an `xhigh` request generated at 49.7 t/s
-beside a held one, against 48.6 t/s alone; the held one advanced by about one
-token per second for those 16 s and then continued at full speed. Without a
-draft model a held request ends with exactly the text of an undisturbed run at
-temperature 0; with MTP drafting the two can part late, as any two runs with a
-different draft pattern can.
-
-With an agent framework, set it per agent, e.g. in Hermes through
-`extra_body: {priority: xhigh}` in the provider entry of the agent you talk
-to. Tested with 1 to 4 slots on a small model and with 2 slots on the 27B
-model: queue order, the free slot, hold and trickle.
+Set it per agent, e.g. in Hermes with `extra_body: {priority: xhigh}` in the
+provider entry of the agent you talk to. [Details](docs/slots.md#request-priority)
 
 ## Decision classifier
 
@@ -399,58 +386,34 @@ question in 0.3 s and a 21-option choice in 0.9 s. Details:
 
 ## Several slots on one GPU
 
-`-np 2 --kv-unified` gives two agents a slot each on one shared KV pool, so an
-orchestrator's chat turn does not wait behind a worker's long run. More agents
-than slots is what the [SSD prompt cache](#the-ssd-prompt-cache) is for.
+Two agents can work at the same time: each gets a slot, and the slots share
+one memory pool for their conversations. A quick chat turn then does not wait
+behind a worker's long run.
 
-- **Admission.** With `--kv-unified-reserve 12288` a request starts beside a
-  running one only while both keep 12k tokens of generation room, otherwise it
-  queues. A conversation that has to give up its cells is saved to SSD first.
-  Without the reserve a full pool fails both requests and wipes both contexts.
-- **Slot ranges.** Each slot keeps its cells in its own range of the pool (with
-  more than two slots, two per region) and attention runs over that range
-  only, so an idle conversation costs the active one nothing.
-- **Shared pass.** Slots that decode at the same moment go through the model
-  in one pass. On by default; `--no-shared-pass` gives every slot its own pass
-  again.
+Set these per model (with a router, in each model's section):
 
-One slot idle with a 41k-token conversation in it. Stock llama.cpp computes
-attention over every occupied cell of the shared cache:
+| setting | default | what it does |
+|---|---|---|
+| `-np 2 --kv-unified` | 4 slots, shared pool | two slots sharing one pool. `-np 2` alone gives each slot a fixed half of the context |
+| `--kv-unified-reserve 12288` | 4096 | room each running request keeps for its answer |
+| `--cache-disk PATH` | off | a conversation is saved to SSD before its slot is reused, instead of being dropped |
 
-| the active slot | other slot empty | stock, other slot holds 41k | this runtime, other slot holds 41k |
-|---|---:|---:|---:|
-| shallow decode t/s | 48 | 31 | 49 |
-| cold 17k prefill t/s | 611 | 369 | 608 |
-| decode t/s at 17k depth | 50 | 36 | 51 |
+The rest works on its own:
 
-Both slots busy. Slots that decode at the same moment share the pass over the
-model: their tokens form one batch of up to 8, the weights are read once, and
-attention still runs per slot over its own range. The draft heads draft in
-step while both are busy (at most 3 tokens ahead instead of 4), so that both
-slots bring batches of the same length. With a pass per slot a loop with both
-decoding took 84 ms, exactly two single-slot loops; shared it takes 44 ms.
+- **No overflow.** A request that does not fit beside the running ones waits
+  for one to finish. In stock llama.cpp both would fail and lose their
+  conversations.
+- **An idle conversation costs nothing.** The active slot keeps 49 t/s beside
+  an idle 41k-token conversation, where stock llama.cpp drops to 31.
+- **Busy slots share the work.** Two slots answering at once go through the
+  model together: 67 t/s in total instead of 46.
+- **A long prompt slows the other slot.** While one slot reads a long prompt,
+  the other answers at a fraction of its speed. Give the agent you talk to
+  `xhigh` and the long prompt waits instead.
 
-| both slots busy | a pass per slot (`--no-shared-pass`) | shared pass |
-|---|---:|---:|
-| both decoding: each slot, t/s | 24.9 and 23.9 | 35.1 and 34.6 |
-| both decoding: total t/s | 46.0 | 66.7 |
-| one slot alone, t/s | 54.0 | 54.8 |
-| one prefills a cold 17k prompt: its prefill t/s | 672 | 668 |
-| ... and the other slot's decode t/s meanwhile | 10.1 | 10.3 |
-
-The logits of a shared pass are the same, bit for bit, as those of each slot
-decoded in a pass of its own (checked on the GPU for 1 to 4 tokens per slot,
-with and without rejected draft tokens; `tests/test-rocmfpx-seq-parity.cpp`
-is the CPU version of that check). A prefilling slot still takes passes of its
-own, which is why the slot beside a cold prefill waits. Both conversations
-stay warm.
-
-The same conversation does not produce bit-identical logits in slot 0 and in
-slot 1: the second slot fills its range from the top of the pool downwards,
-attention sums its cells in another order, and the last bits differ. With a
-4-bit KV cache that grows to 0.1 to 0.3 in the log-probabilities of the ten
-most likely tokens, about what the tile and the vector attention kernel
-differ by on one and the same slot (0.08 to 0.16).
+The first and last hold for every model, the middle two for most: not yet for
+Qwen4, whose sparse attention keeps its memory in a different layout.
+[Details and measurements](docs/slots.md#several-slots-on-one-gpu)
 
 ## Rollback by replay
 

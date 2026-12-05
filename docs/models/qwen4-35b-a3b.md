@@ -33,12 +33,13 @@ llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mmproj mmproj-BF16
   --spec-type ngram-map-k4v --spec-draft-n-max 4 ^
   --ctx-checkpoints 8 --checkpoint-min-step 2048 ^
   --cache-ram 0 --cache-disk D:\llama-cache --cache-disk-limit 65536 --cache-disk-checkpoints 4 ^
-  --temp 1 --top-p 0.95 --top-k 20 --min-p 0 ^
+  --temp 1 --top-p 0.95 --top-k 20 --min-p 0.05 ^
   --reasoning-budget 4096 --reasoning-budget-message "I have thought enough, so I will act on my plan now." ^
   --alias qwen4-35b-a3b --host 0.0.0.0 --port 1234 --api-key-file api-keys.txt
 ```
 
-The sampling is Qwen's recommendation for thinking mode. A load takes about 35 s, 3.4 s of it for copying the experts
+The sampling is Qwen's recommendation for thinking mode, with `--min-p 0.05` instead of 0 as a guard against
+unlikely tokens at temperature 1. A load takes about 35 s, 3.4 s of it for copying the experts
 the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 [expert-handoff.md](../expert-handoff.md#settings-for-the-best-speed).
 
