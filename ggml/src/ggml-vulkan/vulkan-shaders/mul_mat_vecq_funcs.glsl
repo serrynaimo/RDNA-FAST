@@ -884,6 +884,8 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 
 // Non-hoisted path (legacy 4/8-bit types): reproduce the base per-column
 // load+dot without an indexed a_tile array.
+#if !defined(MMVQ_DIRECT_DOT)
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     return dot_a_tile(load_a_tile(ib_a, iqs));
 }
+#endif

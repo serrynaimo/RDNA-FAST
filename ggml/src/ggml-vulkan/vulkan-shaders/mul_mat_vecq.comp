@@ -30,7 +30,11 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 // i-quants). For the legacy 4/8-bit types the unpack is already cheap and the
 // indexed a_tile array can spill on some drivers, so keep those on the base
 // per-column path.
-#if defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
+// The ROCmFP4 / ROCmFPX types define mmvq_dot_product directly (no a_tile), so they stay on the per-column path too.
+#if defined(DATA_A_ROCMFP4) || defined(DATA_A_ROCMFP4_FAST) || defined(DATA_A_ROCMFPX_FP2) || defined(DATA_A_ROCMFPX_FP3) ||     defined(DATA_A_ROCMFPX_FP5) || defined(DATA_A_ROCMFPX_FP6) || defined(DATA_A_ROCMFPX_FP7) || defined(DATA_A_ROCMFPX_FP8)
+#define MMVQ_DIRECT_DOT 1
+#endif
+#if defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(MMVQ_DIRECT_DOT)
 #define MMVQ_USE_HOIST 0
 #else
 #define MMVQ_USE_HOIST 1
