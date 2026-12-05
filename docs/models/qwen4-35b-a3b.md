@@ -3,19 +3,23 @@
 [Qwen's Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): a 35B mixture-of-experts model (256 experts, 8 used
 per token plus a shared one, about 3B active) with vision. 30 of its 40 layers are Gated DeltaNet, which keeps a
 fixed-size state instead of a cache; the other 10 use sparse attention, where an indexer picks the blocks of the
-context each token reads. A table of bigram and trigram embeddings (11.5 GB) feeds its second layer.
+context each token reads. A table of bigram and trigram embeddings (15.4 GB) feeds its second layer.
 
 **Needs:** a 20 GB card, 32 GB of RAM and the model on an NVMe SSD without NTFS compression. 128k tokens of context
-and two slots; two thirds of the experts stay in VRAM, the CPU computes the rest from RAM
+and two slots; more than half of the experts stay in VRAM, the CPU computes the rest from RAM
 ([expert handoff](../expert-handoff.md)).
 
 ## Files
 
-- Unsloth's UD-Q4_K_M, two parts, 35.2 GB:
-  [part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf)
-  (23.7 GB, the model),
-  [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf)
-  (11.5 GB, the n-gram table). Keep both in one folder and pass the first.
+- Unsloth's UD-Q5_K_M, two parts, 42.4 GB:
+  [part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf)
+  (27.0 GB, the model),
+  [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf)
+  (15.4 GB, the n-gram table). Keep both in one folder and pass the first.
+- Smaller and faster, a little further from BF16: UD-Q4_K_M, 35.2 GB
+  ([part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf),
+  [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf)),
+  with the same command ([which quant](#what-we-learned)).
 - [`mmproj-BF16.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf) (0.9 GB) for
   vision.
 
@@ -25,7 +29,7 @@ and two slots; two thirds of the experts stay in VRAM, the CPU computes the rest
 set "PATH=C:\TheRock\rocm-10.2\bin;%PATH%"
 set LLAMA_MAX_QUEUED=3
 
-llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mmproj mmproj-BF16.gguf --no-mmproj-offload ^
+llama-server -m Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --mmproj mmproj-BF16.gguf --no-mmproj-offload ^
   -dev ROCm0 -ngl 999 -fa on --jinja --load-mode mmap --gpu-keepalive-ms 2000 ^
   --expert-cache auto --vram-reserve-mib 2048 -ot per_layer_token_embd=CPU ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
@@ -39,43 +43,42 @@ llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mmproj mmproj-BF16
 ```
 
 The sampling is Qwen's recommendation for thinking mode, with `--min-p 0.05` instead of 0 as a guard against
-unlikely tokens at temperature 1. A load takes about 35 s, 3.4 s of it for copying the experts
+unlikely tokens at temperature 1. A load takes 35-45 s, about 6 s of it for copying the experts
 the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 [expert-handoff.md](../expert-handoff.md#settings-for-the-best-speed).
 
 ## Speed
 
-RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, greedy answers, build 13879, 4 December 2026: the command
-above with `-ub 1024`, without `--cache-disk`, and without `--spec-type` except in the drafting rows. The command's
-`-ub 2048` reads prompts faster still ([below](#what-we-learned)).
+RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, build 13933, 6 December 2026: the command above without
+`--cache-disk`, greedy answers; the code-edit row is the README's bench at temperature 1, with the SSD cache.
 
 | | |
 | --- | ---: |
-| 3.8k-token prompt | 1,741 t/s |
-| 15k-token prompt | 1,707 t/s |
-| 93k-token prompt | 1,639 t/s |
-| Answers | 79.2 t/s |
-| Answers after a 15k-token prompt, the other slot holding a conversation | 76.6 t/s |
-| Answers that copy text from the context, with n-gram drafting | 201 t/s |
-| Answers that copy code from the context, with n-gram drafting | 184 t/s |
-| Two requests at once | 129 t/s together |
-| VRAM | 18.5 GB, plus 0.75 GB of pinned upload buffers in shared memory; nothing spilled |
+| 3.8k-token prompt | 1,906 t/s |
+| 15k-token prompt | 1,976 t/s |
+| 93k-token prompt | 1,972 t/s |
+| Answers | 75.1 t/s |
+| Answers after a 15k-token prompt, the other slot holding a conversation | 70.0 t/s |
+| Code edits that copy the prompt, with n-gram drafting | 264 t/s |
+| Two requests at once | 128 t/s together |
+| VRAM | 18.5 GB, plus 1.1 GB of pinned buffers in shared memory; nothing spilled |
 
-With the SSD cache and n-gram drafting on, as in the command, the two-agent session of the README's
-[Speed](../../README.md#speed) section takes 64 s; LM Studio takes 114 s with the same file.
+With the SSD cache on, as in the command, the two-agent session of the README's [Speed](../../README.md#speed)
+section takes 59 s, with prompts at 1,828-1,867 t/s and answers at 77-80 t/s; LM Studio takes 114 s with the
+smaller UD-Q4_K_M.
 
 ## What we learned
 
-- **Expert handoff makes 128k fit.** Without its n-gram table the UD-Q4_K_M holds 23.7 GB of weights, more than the
-  card has beside 128k of context and two slots. 6,919 of the 10,240 routed experts (68%) stay in VRAM; the CPU
-  computes the others from a 6.5 GB copy in locked RAM. The cache swaps in the experts the conversation uses: with
+- **Expert handoff makes 128k fit.** Without its n-gram table the UD-Q5_K_M holds 27.0 GB of weights, more than the
+  card has beside 128k of context and two slots. 5,792 of the 10,240 routed experts (57%) stay in VRAM; the CPU
+  computes the others from a 10.2 GB copy in locked RAM. The cache swaps in the experts the conversation uses: with
   the UD-IQ4_XS, the VRAM hit rate rose from about 76% to 91% within the first minute.
 - **Prompts in batches of 2048 tokens.** Every prompt batch uploads the experts the VRAM cache misses, about 10 GB
   with the UD-Q5_K_M, whatever the batch size, so twice the batch means half the uploads. With the UD-Q5_K_M (build
   13933, 6 December 2026), `-ub 2048` read prompts 42-47% faster than `-ub 1024`: 1,906, 1,976 and 1,972 t/s at 3.8k,
   15k and 93k tokens, against 1,295, 1,381 and 1,389. Answers stayed within 4%. `-ub 4096` made prompts another
   6-16% faster, but its larger compute buffers left 6% fewer experts in VRAM, and answers ran 5-7% slower.
-- **The n-gram table stays on the SSD.** `-ot per_layer_token_embd=CPU` keeps the 11.5 GB table out of VRAM and RAM,
+- **The n-gram table stays on the SSD.** `-ot per_layer_token_embd=CPU` keeps the 15.4 GB table out of VRAM and RAM,
   and each token reads its rows from the file. Windows ran those reads one at a time on the file's handle, which
   capped prompts near 540 t/s; RDNA-FAST keeps 16 reads in flight per thread.
 - **Sparse attention on the matrix cores.** Qwen4 has 16 query heads on 2 KV heads. RDNA-FAST's sparse-attention
@@ -88,15 +91,17 @@ With the SSD cache and n-gram drafting on, as in the command, the two-agent sess
 - **N-gram drafting, not MTP.** Qwen4's MTP head made answers 23% slower with 3-token drafts: its 4-token verify
   batches route to experts the VRAM cache misses, so each pass waits for the CPU. Shorter drafts lose too. With 1-token
   drafts, answers at temperature 1 ran 6% slower (80.3 to 75.3 t/s) and prompts 12-17% slower: the head's own experts
-  take VRAM, so 62.5% of the main experts fit instead of 67.5%, and the head also runs over the prompt. 2-token drafts
+  take VRAM, so 62.5% of UD-Q4_K_M's main experts fit instead of 67.5%, and the head also runs over the prompt. 2-token drafts
   were slower still. `--spec-type ngram-map-k4v` drafts from the context where the
   answer repeats it: copied text went from 90 to 201 t/s and copied code from 78 to 184. Answers that repeat nothing
   get no drafts.
-- **UD-Q4_K_M is the closest to BF16, and still fast.** Against the BF16 on our agent text (8 x 2,048 tokens), the
-  mean KL divergence is 0.044 for UD-Q4_K_M, 0.054 for UD-IQ4_NL, 0.066 for UD-IQ4_XS and 0.090 for ggml-org's
-  Q4_K_M, the GGUF Qwen's announcement links (the same top token 90.2%, 89.0%, 87.9% and 86.4% of the time).
-  UD-IQ4_XS is the fastest: on the same build UD-Q4_K_M runs prompts 7-9% slower and answers 8% slower, because its
-  bigger experts leave more of them to the CPU (68% fit in VRAM against 81%). On an earlier build, UD-IQ4_NL ran
+- **UD-Q5_K_M is the closest to BF16.** Against the BF16 on our agent text (8 x 2,048 tokens), the mean KL
+  divergence is 0.041 for UD-Q5_K_M, 0.044 for UD-Q4_K_M, 0.054 for UD-IQ4_NL, 0.066 for UD-IQ4_XS and 0.090 for
+  ggml-org's Q4_K_M, the GGUF Qwen's announcement links (the same top token 90.6%, 90.2%, 89.0%, 87.9% and 86.4% of
+  the time). Smaller quants are faster, because bigger experts leave more of them to the CPU: at `-ub 1024`, 58% of
+  UD-Q5_K_M's experts fit in VRAM, 68% of UD-Q4_K_M's and 81% of UD-IQ4_XS's. On build 13879, UD-Q5_K_M ran prompts
+  16-31% slower than UD-Q4_K_M and answers 3% slower; UD-Q4_K_M ran prompts 7-9% slower than UD-IQ4_XS and answers
+  8% slower. On an earlier build, UD-IQ4_NL ran
   prompts 16-27% slower than UD-IQ4_XS and ggml-org's Q4_K_M 18-30% slower, both further from BF16 than UD-Q4_K_M.
   RadixArk's calibrated NVFP4 experts spliced into the UD-IQ4_XS scored 0.071, no better than the UD-IQ4_XS.
 - **A race in the expert uploads, fixed.** Long prompts sometimes answered "3333…" after the cache's first swaps: the

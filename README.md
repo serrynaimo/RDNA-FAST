@@ -14,8 +14,8 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 - **Faster agent loops than LM Studio on the same card.** Leveraging ROCm 10
   and weeks of kernel optimization for maximum performance. With the same
-  model, quant and context, a scripted two-agent session finishes in 64 s
-  instead of 114 s. [Numbers](#speed)
+  model and context, even on a bigger quant, a scripted two-agent session
+  finishes in 59 s instead of 114 s. [Numbers](#speed)
 
 - **Fast Multi-token prediction.** The model's own MTP head drafts tokens
   ahead. When an answer repeats text from the prompt, as code edits do, n-gram
@@ -65,24 +65,26 @@ are appreciated.
 
 ![Speed against LM Studio (llama.cpp) on an RX 7900 XT](media/speed-vs-lmstudio.svg)
 
-Against LM Studio on the same card, with the same model, quant and context: one
-scripted two-agent session with identical prompts (14 requests; an orchestrator
-grows from 4k to 41k tokens, a 10k-token worker is called twice in between):
+Against LM Studio on the same card, with the same model and context, and the
+bigger UD-Q5_K_M quant on our side: one scripted two-agent session with
+identical prompts (14 requests; an orchestrator grows from 4k to 41k tokens, a
+10k-token worker is called twice in between):
 
 | | LM Studio | this runtime |
 |---|---:|---:|
-| **the session, wall-clock** | **114 s** | **64 s** |
-| prefill t/s, cold 4k prompt | 924 | 1,410 |
-| prefill t/s, 4.3k new tokens at 17k depth | 902 | 1,548 |
-| prefill t/s, 4.0k new tokens at 41k depth | 768 | 1,570 |
-| decode t/s at 4k depth | 43.5 | 75.8 |
-| decode t/s at 17k depth | 42.5 | 78.6 |
-| decode t/s at 41k depth | 40.7 | 78.3 |
-| decode t/s, text copy boost: code edit that copies the prompt | no option | 287 |
+| **the session, wall-clock** | **114 s** | **59 s** |
+| prefill t/s, cold 4k prompt | 924 | 1,867 |
+| prefill t/s, 4.3k new tokens at 17k depth | 902 | 1,828 |
+| prefill t/s, 4.0k new tokens at 41k depth | 768 | 1,831 |
+| decode t/s at 4k depth | 43.5 | 77.5 |
+| decode t/s at 17k depth | 42.5 | 79.4 |
+| decode t/s at 41k depth | 40.7 | 79.9 |
+| decode t/s, text copy boost: code edit that copies the prompt | no option | 264 |
 
-<sub>4 and 5 December 2026. Both run Qwen4 35B-A3B UD-Q4_K_M at `-c 131072` with
-flash attention, a q4_0 KV cache and two sessions, the best of two runs for each
-value. LM Studio is its ROCm llama.cpp runtime 2.86.0 with batch 2048 / 1024 and
+<sub>5 and 6 December 2026. Both run Qwen4 35B-A3B at `-c 131072` with flash
+attention, a q4_0 KV cache and two sessions, the best of two runs for each
+value; this runtime on UD-Q5_K_M (42.4 GB), LM Studio on UD-Q4_K_M (35.2 GB).
+LM Studio is its ROCm llama.cpp runtime 2.86.0 with batch 2048 / 1024 and
 30% of the expert layers on the CPU, its fastest setting on this machine: with
 fewer the model spills out of VRAM, its MoE expert cache fits in RAM only beside
 more expert layers on the CPU, which answer slower, and MTP drafting does not fit
@@ -92,25 +94,24 @@ status page's **Run bench**. The edit row is the text copy boost, n-gram
 drafting, the best of three edits; LM Studio's settings offer no n-gram
 drafting.</sub>
 
-**Which quant.** Of the 4-bit quants we tested, Unsloth's UD-Q4_K_M is the
-closest to BF16 (mean KL divergence 0.044 on our agent text, against 0.066 for
-UD-IQ4_XS), so the recipe uses it. On AMD cards the IQ quants are smaller than
-K-quants of similar quality, so more of the model stays on the card: UD-IQ4_XS
-keeps 81% of Qwen4's experts in VRAM against 68%, and UD-Q4_K_M runs prompts
-7-9% and answers 8% slower. [Details](docs/models/qwen4-35b-a3b.md#what-we-learned)
+**Which quant.** The recipe uses Unsloth's UD-Q5_K_M, the closest to BF16 of
+the quants we tested: mean KL divergence 0.041 on our agent text, against 0.044
+for UD-Q4_K_M and 0.066 for UD-IQ4_XS. Smaller quants keep more of the model on
+the card and run faster: UD-IQ4_XS keeps 81% of Qwen4's experts in VRAM,
+UD-Q4_K_M 68% and UD-Q5_K_M 58%. [Details](docs/models/qwen4-35b-a3b.md#what-we-learned)
 
 Decode, 450-token answers at temperature 1, the best of nine answers each:
 
 | decode t/s | peak |
 |---|---:|
-| prose | 82.0 |
-| code | 81.0 |
+| prose | 84.2 |
+| code | 81.8 |
 
-Cold prompts, from the recipe's speed table (no SSD cache, no drafting):
+Cold prompts, from the recipe's speed table (no SSD cache):
 
 | | 3.8k | 15k | 93k |
 |---|---:|---:|---:|
-| prefill t/s, average over the prompt | 1,741 | 1,707 | 1,639 |
+| prefill t/s, average over the prompt | 1,906 | 1,976 | 1,972 |
 
 ## Quick start
 
@@ -119,7 +120,7 @@ RX 7900 XT and what we learned running it.
 
 | Model | Good for | Download | Context on 20 GB | Answers | |
 |---|---|---:|---:|---:|---|
-| **Qwen4 35B-A3B** Q4_K_M | Agent work and long documents: Qwen's 35B MoE with vision and the fastest long prompts here; needs 32 GB of RAM | 35.2 GB | 128k | ~79 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
+| **Qwen4 35B-A3B** Q5_K_M | Agent work and long documents: Qwen's 35B MoE with vision and the fastest long prompts here; needs 32 GB of RAM | 42.4 GB | 128k | ~79 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 35-55 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 | **Swift 1.5 27B** IQ4_XS | A dense 27B for agent work, with vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
