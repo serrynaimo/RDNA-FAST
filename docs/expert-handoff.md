@@ -99,8 +99,10 @@ VRAM, Gemma 4 with half its experts on the CPU has a KL divergence of about 0.08
   up to 14% faster. It takes VRAM that the expert cache then lacks, so long prompts are about 5% slower (see Results);
   on a card with VRAM to spare that cost goes away. N-gram drafting (`--spec-type ngram-*`) halved the speed of copied
   text: every draft it checks costs the CPU more than it saves.
-- **Keep the default batch size.** `-ub 4096` makes the compute buffers larger, which leaves fewer experts in VRAM: on
-  the 20 GB card prompts and answers both got slower.
+- **Prompts in batches of 2048 tokens.** Every prompt batch uploads the experts the VRAM cache misses, so bigger
+  batches need fewer uploads: Qwen4 35B-A3B read prompts 42-47% faster at `-ub 2048` than at 1024, with answers
+  within 4%. `-ub 4096` makes the compute buffers larger, which leaves fewer experts in VRAM: on the 20 GB card,
+  answers got slower with both Qwen4 and Flash-Next, and so did Flash-Next's prompts.
 - **Workers.** Lower `--pool-workers` only if other CPU-heavy programs share the machine.
 - **If you choose the quant:** experts in Q2_0, Q4_0, Q8_0, IQ4_NL, MXFP4, IQ4_XS, Q4_K, Q5_K or Q6_K make prompts
   faster than IQ2, IQ3, Q2_K or Q3_K ones: the CPU computes them up to twice as fast when several tokens share an

@@ -29,7 +29,7 @@ llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --mmproj mmproj-BF16
   -dev ROCm0 -ngl 999 -fa on --jinja --load-mode mmap --gpu-keepalive-ms 2000 ^
   --expert-cache auto --vram-reserve-mib 2048 -ot per_layer_token_embd=CPU ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
-  -ctk q4_0 -ctv q4_0 -b 2048 -ub 1024 ^
+  -ctk q4_0 -ctv q4_0 -b 2048 -ub 2048 ^
   --spec-type ngram-map-k4v --spec-draft-n-max 4 ^
   --ctx-checkpoints 8 --checkpoint-min-step 2048 ^
   --cache-ram 0 --cache-disk D:\llama-cache --cache-disk-limit 65536 --cache-disk-checkpoints 4 ^
@@ -46,7 +46,8 @@ the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 ## Speed
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, greedy answers, build 13879, 4 December 2026: the command
-above without `--cache-disk`, and without `--spec-type` except in the drafting rows.
+above with `-ub 1024`, without `--cache-disk`, and without `--spec-type` except in the drafting rows. The command's
+`-ub 2048` reads prompts faster still ([below](#what-we-learned)).
 
 | | |
 | --- | ---: |
@@ -69,6 +70,11 @@ With the SSD cache and n-gram drafting on, as in the command, the two-agent sess
   card has beside 128k of context and two slots. 6,919 of the 10,240 routed experts (68%) stay in VRAM; the CPU
   computes the others from a 6.5 GB copy in locked RAM. The cache swaps in the experts the conversation uses: with
   the UD-IQ4_XS, the VRAM hit rate rose from about 76% to 91% within the first minute.
+- **Prompts in batches of 2048 tokens.** Every prompt batch uploads the experts the VRAM cache misses, about 10 GB
+  with the UD-Q5_K_M, whatever the batch size, so twice the batch means half the uploads. With the UD-Q5_K_M (build
+  13933, 6 December 2026), `-ub 2048` read prompts 42-47% faster than `-ub 1024`: 1,906, 1,976 and 1,972 t/s at 3.8k,
+  15k and 93k tokens, against 1,295, 1,381 and 1,389. Answers stayed within 4%. `-ub 4096` made prompts another
+  6-16% faster, but its larger compute buffers left 6% fewer experts in VRAM, and answers ran 5-7% slower.
 - **The n-gram table stays on the SSD.** `-ot per_layer_token_embd=CPU` keeps the 11.5 GB table out of VRAM and RAM,
   and each token reads its rows from the file. Windows ran those reads one at a time on the file's handle, which
   capped prompts near 540 t/s; RDNA-FAST keeps 16 reads in flight per thread.
