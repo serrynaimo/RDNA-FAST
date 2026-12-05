@@ -576,6 +576,7 @@ llama_model_hy_v4::graph::graph(const llama_model & model, const llm_graph_param
         }
 
         inpL = build_hc_post(cur, residual, post, il);
+        inpL = build_cvec(inpL, il);
         cb(inpL, "l_out", il);
     }
 
