@@ -75,10 +75,10 @@ void llama_model_ergo::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_ergo::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
-llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_ergo::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -111,13 +111,24 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
             cb(Qcur, "Qcur_normed", il);
             cb(Kcur, "Kcur_normed", il);
 
-            Qcur = build_rope(Qcur, inp_pos, il);
-            Kcur = build_rope(Kcur, inp_pos, il);
+            // SWA layers have RoPE, full attention layers are NoPE (rope_pattern; upstream's per-model build_rope
+            // of #31683 is not in our tree)
+            if (hparams.has_rope(il)) {
+                const float freq_base_l  = model.get_rope_freq_base (cparams, il);
+                const float freq_scale_l = model.get_rope_freq_scale(cparams, il);
+
+                Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr,
+                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+                Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr,
+                        n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+            }
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
 
             cur = build_attn(inp_attn,
-                    layer.wo, NULL,
+                    layer.wo, NULL, layer.wo_s,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         }
 
@@ -138,9 +149,9 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
-                    layer.ffn_up,   NULL,
-                    NULL,           NULL,
-                    layer.ffn_down, NULL,
+                    layer.ffn_up,   NULL, NULL,
+                    NULL,           NULL, NULL,
+                    layer.ffn_down, NULL, NULL,
                     NULL,
                     LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
             cb(cur, "ffn_out", il);
@@ -157,14 +168,14 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il,
-                    nullptr, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     layer.ffn_post_exp_norm, hparams.f_norm_rms_eps);
             cb(moe_out, "ffn_moe_out", il);
 
             ggml_tensor * shexp_out = build_ffn(cur,
-                    layer.ffn_up_shexp,   NULL,
-                    NULL,                 NULL,
-                    layer.ffn_down_shexp, NULL,
+                    layer.ffn_up_shexp,   NULL, NULL,
+                    NULL,                 NULL, NULL,
+                    layer.ffn_down_shexp, NULL, NULL,
                     NULL,
                     LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
             shexp_out = build_norm(shexp_out, layer.ffn_post_shexp_norm, NULL, LLM_NORM_RMS, il);
