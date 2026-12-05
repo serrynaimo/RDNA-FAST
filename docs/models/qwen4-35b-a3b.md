@@ -79,8 +79,11 @@ With the SSD cache and n-gram drafting on, as in the command, the two-agent sess
 - **Two slots, each with its own attention state.** The sparse attention keeps a per-conversation summary of the
   context's blocks. With one shared summary, an answer after a 15k-token prompt ran at 49 t/s on the UD-IQ4_XS while
   the other slot held a conversation, against 74-78 alone. Each slot now keeps its own, and that answer runs at 83 t/s.
-- **N-gram drafting, not MTP.** Qwen4's MTP head made answers 23% slower: its 4-token verify batches route to experts
-  the VRAM cache misses, so each pass waits for the CPU. `--spec-type ngram-map-k4v` drafts from the context where the
+- **N-gram drafting, not MTP.** Qwen4's MTP head made answers 23% slower with 3-token drafts: its 4-token verify
+  batches route to experts the VRAM cache misses, so each pass waits for the CPU. Shorter drafts lose too. With 1-token
+  drafts, answers at temperature 1 ran 6% slower (80.3 to 75.3 t/s) and prompts 12-17% slower: the head's own experts
+  take VRAM, so 62.5% of the main experts fit instead of 67.5%, and the head also runs over the prompt. 2-token drafts
+  were slower still. `--spec-type ngram-map-k4v` drafts from the context where the
   answer repeats it: copied text went from 90 to 201 t/s and copied code from 78 to 184. Answers that repeat nothing
   get no drafts.
 - **UD-Q4_K_M is the closest to BF16, and still fast.** Against the BF16 on our agent text (8 x 2,048 tokens), the
