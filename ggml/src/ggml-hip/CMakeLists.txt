@@ -185,10 +185,17 @@ target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hip
 # 10.0.3684, 2026-11-05). The HIP runtime of the ROCm this build uses goes next to the binaries, as in llama.cpp's
 # Windows ROCm releases, so the runtime always matches the ROCm libraries. With the 7.2 HIP SDK that is the driver's own
 # runtime build. GGML_HIP_BUNDLE_RUNTIME=OFF leaves it to the system.
+# The runtime comes from the ROCm the build links (hip_DIR = <root>/lib/cmake/hip) first: HIP_PATH can name another
+# install (the 7.2 HIP SDK sets it system-wide), and a TheRock 10.2 build then ran on 7.2's runtime + comgr, decode -4%
+# against the same code on 10.2's runtime (2026-12-07, vanilla-sync-1207 w1/w2).
 option(GGML_HIP_BUNDLE_RUNTIME "ggml: copy the HIP runtime DLLs next to the binaries (Windows)" ON)
 if (WIN32 AND GGML_HIP_BUNDLE_RUNTIME)
     set(HIP_RUNTIME_DIR "")
-    foreach (root "$ENV{HIP_PATH}" "${ROCM_PATH}" "$ENV{ROCM_PATH}")
+    set(HIP_PKG_ROOT "")
+    if (hip_DIR)
+        get_filename_component(HIP_PKG_ROOT "${hip_DIR}/../../.." ABSOLUTE)
+    endif()
+    foreach (root "${HIP_PKG_ROOT}" "$ENV{HIP_PATH}" "${ROCM_PATH}" "$ENV{ROCM_PATH}")
         if (root AND EXISTS "${root}/bin")
             file(GLOB HIP_RUNTIME_DLLS "${root}/bin/amdhip64_*.dll" "${root}/bin/amd_comgr*.dll" "${root}/bin/rocm_kpack.dll")
             if (HIP_RUNTIME_DLLS)

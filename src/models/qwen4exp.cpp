@@ -752,7 +752,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
         res_hc = build_hc_combine(res_hc, cur, inject, il);
 
-        // "l_last" is the layer output name that build_cvec and imatrix look for
+        res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
     }
 
@@ -882,8 +882,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     }
     if (!inp_attn) { inp_attn = build_attn_inp_kv(); }
 
-    ggml_tensor * h_norm = ggml_rms_norm(ctx0, h_state, hparams.f_norm_rms_eps);
-    h_norm = ggml_reshape_2d(ctx0, h_norm, hc_dim, n_tokens);
+    // one RMS over the whole hc*n_embd trunk residual, not per hc stream, as in the reference MTP (upstream #33778)
+    ggml_tensor * h_norm = ggml_rms_norm(ctx0, ggml_reshape_2d(ctx0, h_state, hc_dim, n_tokens), hparams.f_norm_rms_eps);
     h_norm = ggml_mul(ctx0, h_norm, layer.nextn.hnorm);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
     cb(h_norm, "mtp_hnorm", il);

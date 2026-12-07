@@ -94,6 +94,12 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         cb(cur, "attn_out", il);
 
+        if (il == n_layer - 1 && inp_out_ids) {
+            cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
+            attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+            inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
+        }
+
         ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
         gate = ggml_sigmoid(ctx0, gate);
         cb(gate, "attn_gate", il);
@@ -107,11 +113,6 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
 
         cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
         cb(cur, "attn_out_proj", il);
-
-        if (il == n_layer - 1 && inp_out_ids) {
-            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
-        }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
