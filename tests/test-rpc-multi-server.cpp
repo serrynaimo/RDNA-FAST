@@ -4,6 +4,8 @@
 #include "ggml-rpc.h"
 #include "ggml.h"
 
+#include <cstring>
+
 int main(int argc, char ** argv) {
     GGML_ASSERT(argc == 3);
     ggml_backend_load_all();
@@ -61,6 +63,27 @@ int main(int argc, char ** argv) {
     // ask for the packed tensor first, so a cache keyed without nb[] holds the smaller size
     GGML_ASSERT(ggml_backend_buft_get_alloc_size(buft, packed)  >= ggml_nbytes(packed));
     GGML_ASSERT(ggml_backend_buft_get_alloc_size(buft, strided) >= ggml_nbytes(strided));
+
+    // A zero-byte async read must not leave its reply on the socket, the next command would read it.
+    {
+        ggml_context * ctx_get = ggml_init(params);
+        ggml_tensor * src = ggml_new_tensor_1d(ctx_get, GGML_TYPE_F32, 4);
+        ggml_backend_buffer_t buffer_get = ggml_backend_alloc_ctx_tensors(ctx_get, backend_a);
+        GGML_ASSERT(buffer_get != nullptr);
+
+        const float data[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        ggml_backend_tensor_set(src, data, 0, sizeof(data));
+
+        // e.g. a split input with no rows, the destination can be null
+        ggml_backend_tensor_get_async(backend_a, src, nullptr, 0, 0);
+
+        float result[4] = {};
+        ggml_backend_tensor_get(src, result, 0, sizeof(result));
+        GGML_ASSERT(memcmp(data, result, sizeof(data)) == 0);
+
+        ggml_backend_buffer_free(buffer_get);
+        ggml_free(ctx_get);
+    }
 
     ggml_free(ctx);
     ggml_backend_free(backend_b);
