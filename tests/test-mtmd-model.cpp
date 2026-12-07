@@ -533,7 +533,6 @@ static bool make_mmproj_g1(projector_type proj, mmproj_writer & w, test_model & 
                 tm.vision = true;
             } break;
         case PROJECTOR_TYPE_HUNYUANVL:
-        case PROJECTOR_TYPE_HY_V4_FLASH:
             {
                 // pos embd resampled on the host, conv merger with a newline column
                 const bool     is_hy = proj == PROJECTOR_TYPE_HUNYUANVL;
