@@ -631,6 +631,13 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
                 };
             } else if (type == "any") {
                 oai_body["tool_choice"] = "required";
+            } else if (type == "none") {
+                oai_body["tool_choice"] = "none";   // [TAG_ANTHROPIC_TOOL_CHOICE]
+            }
+            // [TAG_ANTHROPIC_TOOL_CHOICE] disable_parallel_tool_use (on auto / any / tool) = OpenAI's parallel_tool_calls
+            // false: at most one tool call. Without it the grammar allowed parallel calls whatever the client asked.
+            if (json_value(tc, "disable_parallel_tool_use", false)) {
+                oai_body["parallel_tool_calls"] = false;
             }
         }
     }
