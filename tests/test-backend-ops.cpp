@@ -12403,7 +12403,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int tokens : {1, 9, 64, 65, 512, 513}) {
         test_cases.emplace_back(new test_hc_up_pre(tokens));
     }
-    for (auto type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+    for (auto type : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
         for (int tokens : {255,256,257,383,384,385}) test_cases.emplace_back(new test_ple_conv(type,256,tokens));
         test_cases.emplace_back(new test_ple_conv(type,256,256,1));
         test_cases.emplace_back(new test_ple_conv(type,256,256,4,1));

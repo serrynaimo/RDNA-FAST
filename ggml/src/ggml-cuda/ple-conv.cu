@@ -95,7 +95,7 @@ static bool ple_conv_check(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv
             if (!src || src->op != GGML_OP_CONT) return false;
             const ggml_tensor * wv = src->src[0]; if (!wv || wv->op != GGML_OP_VIEW || !wv->view_src) return false;
             const ggml_tensor * W = wv->view_src;
-            if ((W->type != GGML_TYPE_F16 && W->type != GGML_TYPE_F32) || W->ne[0] != 4 || W->ne[1] != C || !ggml_is_contiguous(W)) return false;
+            if ((W->type != GGML_TYPE_F16 && W->type != GGML_TYPE_BF16 && W->type != GGML_TYPE_F32) || W->ne[0] != 4 || W->ne[1] != C || !ggml_is_contiguous(W)) return false;
             if (wv->view_offs != (size_t) k * ggml_type_size(W->type) || wv->nb[1] != W->nb[1]) return false;
             if (wroot && wroot != W) return false; wroot = W;
             if (k == 0) chain = t; else { /* add comes next */ }
@@ -174,6 +174,9 @@ void ggml_cuda_ple_conv_direct(ggml_backend_cuda_context & ctx, const ggml_cuda_
     if (m.w->type == GGML_TYPE_F32) {
         ple_conv_kernel<4, 3, TT, float><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
             (const float *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T);
+    } else if (m.w->type == GGML_TYPE_BF16) {
+        ple_conv_kernel<4, 3, TT, nv_bfloat16><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
+            (const nv_bfloat16 *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T);
     } else {
         ple_conv_kernel<4, 3, TT, half><<<grid, 256, 0, ctx.stream()>>>((const float *) m.state->data, (const float *) m.x->data,
             (const half *) m.w->data, (float *) m.out->data, (int) m.C, (int) m.T);

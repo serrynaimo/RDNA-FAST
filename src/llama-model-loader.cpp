@@ -1106,6 +1106,11 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, w->ne[0], w->ne[1], w->ne[2], w->ne[3]);
                 op_tensor = ggml_mul(ctx, a, w);
             } break;
+        case GGML_OP_CPY:
+            {
+                // the weight is only read through a cast to F32 (qwen4exp ple_conv taps)
+                op_tensor = ggml_cast(ctx, w, GGML_TYPE_F32);
+            } break;
         case GGML_OP_DIV:
             {
                 ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, w->ne[0]);
