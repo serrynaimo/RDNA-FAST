@@ -6627,6 +6627,180 @@ struct test_gated_delta_net_cache_fusion : public test_case {
     }
 };
 
+// [TAG_GDN_PROLOGUE] a gated delta net layer's inputs: RMS_NORM, SCALE (q), RMS_NORM, SCALE (k), ADD(alpha, dt),
+// SOFTPLUS, MUL(a), RESHAPE (gate), SIGMOID (beta), then the plain or the replay op and the cache store. sched: the graph
+// in the order the model builds it, allocated by the scheduler (its graph_optimize gathers the chain in front of the op
+// and keeps the raw inputs allocated); otherwise the chain is built right in front of the op. Checks the attention
+// scores, the stored states and, with replay, the records of the hist write rows (k, the gate and beta after the
+// prologue). From upstream #33868, on our ops
+struct test_gdn_prologue : public test_case {
+    const int64_t head_count; // k heads
+    const int     v_repeat;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int64_t K;          // snapshot slots, or the replay window
+    const bool    replay;
+    const bool    merged;     // beta and alpha are the rows of one matmul output
+    const bool    sched;
+
+    static constexpr int64_t S = 128;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_PROLOGUE";
+    }
+
+    bool run_whole_graph() override { return true; }
+    bool use_scheduler_allocation() override { return sched; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(head_count, v_repeat, n_seq_tokens, n_seqs, K, replay, merged, sched);
+    }
+
+    test_gdn_prologue(int64_t head_count = 4, int v_repeat = 2, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
+            int64_t K = 4, bool replay = true, bool merged = true, bool sched = false)
+        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), K(K), replay(replay),
+          merged(merged), sched(sched) {}
+
+    int64_t rec() const {
+        return 2*S*head_count*v_repeat + 2*head_count*v_repeat;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        const int64_t H_k = head_count;
+        const int64_t H   = head_count * v_repeat;
+        const int64_t T   = n_seq_tokens;
+        const int64_t D   = S*S*H;
+        const float   eps = 1e-6f;
+
+        ggml_tensor * conv  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (2*H_k + H)*S, T, n_seqs);
+        ggml_tensor * ba    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*H, T*n_seqs);
+        ggml_tensor * am    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T*n_seqs);
+        ggml_tensor * bm    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T*n_seqs);
+        ggml_tensor * dt    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * a     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_seqs);
+        ggml_set_name(a,     "a");
+        ggml_set_name(state, "state");
+
+        const size_t row = ggml_row_size(GGML_TYPE_F32, S);
+
+        ggml_tensor * q_raw = ggml_view_4d(ctx, conv, S, H_k, T, n_seqs, row, conv->nb[1], conv->nb[2], 0);
+        ggml_tensor * k_raw = ggml_view_4d(ctx, conv, S, H_k, T, n_seqs, row, conv->nb[1], conv->nb[2], H_k*row);
+        ggml_tensor * v     = ggml_view_4d(ctx, conv, S, H,   T, n_seqs, row, conv->nb[1], conv->nb[2], 2*H_k*row);
+
+        ggml_tensor * alpha;
+        ggml_tensor * beta;
+        if (merged) {
+            beta  = ggml_view_4d(ctx, ba, 1, H, T, n_seqs, ggml_element_size(ba), ba->nb[1], ba->nb[1]*T, 0);
+            alpha = ggml_view_3d(ctx, ba, H, T, n_seqs, ba->nb[1], ba->nb[1]*T, ggml_row_size(ba->type, H));
+        } else {
+            beta  = ggml_reshape_4d(ctx, bm, 1, H, T, n_seqs);
+            alpha = ggml_reshape_3d(ctx, am, H, T, n_seqs);
+        }
+
+        ggml_tensor * q = ggml_scale(ctx, ggml_rms_norm(ctx, q_raw, eps/S), 1.0f/sqrtf((float) S));
+        ggml_tensor * k = ggml_scale(ctx, ggml_rms_norm(ctx, k_raw, eps/S), 1.0f/sqrtf((float) S));
+        ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        g = ggml_reshape_4d(ctx, g, 1, H, T, n_seqs);
+        ggml_tensor * b = ggml_sigmoid(ctx, beta);
+        if (gf && !sched) {
+            for (ggml_tensor * t : { q_raw, k_raw, v, alpha, beta, q, k, g, b }) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+
+        ggml_tensor * hist = nullptr;
+        ggml_tensor * out;
+        if (replay) {
+            hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rec()*(K - 1), 2*n_seqs);
+            ggml_tensor * rep = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, n_seqs);
+            ggml_set_name(hist, "hist");
+            ggml_set_name(rep,  "rep");
+            out = ggml_gated_delta_net_replay(ctx, q, k, v, g, b, state, hist, rep, K);
+        } else {
+            out = ggml_gated_delta_net(ctx, q, k, v, g, b, state, K);
+        }
+
+        // the store of the states the op wrote into a cache, as build_recurrent_attn does
+        const int64_t n_written = std::min<int64_t>(T, replay ? 2 : K);
+        ggml_tensor * src = ggml_view_3d(ctx, out, D, n_seqs, n_written,
+                ggml_row_size(out->type, D), ggml_row_size(out->type, D*n_seqs), ggml_row_size(out->type, S*H*T*n_seqs));
+        ggml_tensor * cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_seqs, n_written);
+        ggml_set_name(cache, "cache");
+        ggml_tensor * st = ggml_cpy(ctx, src, ggml_view_3d(ctx, cache, D, n_seqs, n_written, cache->nb[1], cache->nb[2], 0));
+        if (gf) {
+            ggml_build_forward_expand(gf, st);
+        }
+        verify.push_back(st);
+
+        if (replay && K > 1 && T > 1) {
+            // the write rows: the records of the tokens after the replay base
+            ggml_tensor * rows = ggml_view_2d(ctx, hist, hist->ne[0], n_seqs, hist->nb[1], n_seqs*hist->nb[1]);
+            rows = ggml_dup(ctx, rows);
+            if (gf) {
+                ggml_build_forward_expand(gf, rows);
+            }
+            verify.push_back(rows);
+        }
+
+        ggml_tensor * attn = ggml_view_4d(ctx, out, S, H, T, n_seqs, row, ggml_row_size(out->type, S*H), ggml_row_size(out->type, S*H*T), 0);
+        attn = ggml_dup(ctx, attn);
+        ggml_set_name(attn, "attn");
+        verify.push_back(attn);
+        return attn;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const int64_t H = head_count * v_repeat;
+        std::default_random_engine rng(0x6d4e);
+        std::uniform_real_distribution<float> unit(-1.0f, 1.0f), gate(-8.0f, -1e-4f), b01(0.0f, 1.0f), vv(-0.3f, 5.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "a") == 0) {
+                init_tensor_uniform(t, -2.0f, -0.1f);
+            } else if (strcmp(t->name, "state") == 0) {
+                init_tensor_uniform(t, -0.1f, 0.1f);
+            } else if (strcmp(t->name, "cache") == 0) {
+                init_tensor_uniform(t, 0.0f, 0.0f);
+            } else if (strcmp(t->name, "hist") == 0) {
+                // records [k (unit rows) | v | g | beta]
+                std::vector<float> h(ggml_nelements(t));
+                const int64_t n_rec = (int64_t) h.size() / rec();
+                for (int64_t r = 0; r < n_rec; ++r) {
+                    float * p = h.data() + r*rec();
+                    for (int64_t hh = 0; hh < H; ++hh) {
+                        float n2 = 0.0f;
+                        for (int64_t i = 0; i < S; ++i) { p[hh*S + i] = unit(rng); n2 += p[hh*S + i]*p[hh*S + i]; }
+                        for (int64_t i = 0; i < S; ++i) { p[hh*S + i] /= sqrtf(n2); }
+                    }
+                    for (int64_t i = 0; i < S*H; ++i) { p[S*H + i]       = vv(rng); }
+                    for (int64_t i = 0; i < H; ++i)   { p[2*S*H + i]     = gate(rng); }
+                    for (int64_t i = 0; i < H; ++i)   { p[2*S*H + H + i] = b01(rng); }
+                }
+                ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "rep") == 0) {
+                std::vector<int32_t> r(3*n_seqs);
+                for (int64_t s = 0; s < n_seqs; ++s) {
+                    r[3*s + 0] = (int32_t) ((1 + s) % K);
+                    r[3*s + 1] = (int32_t) s;
+                    r[3*s + 2] = (int32_t) (n_seqs + s);
+                }
+                ggml_backend_tensor_set(t, r.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_LINEAR_ATTN
 struct test_gla : public test_case {
     const ggml_type type;
@@ -15750,6 +15924,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 32,   4, 2, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 128, 130, 1, 4));
+
+    // [TAG_GDN_PROLOGUE] the gdn with the norms, gate and beta in front (Qwen4: 16 k heads, 32 v heads); 70+ tokens
+    // with one seq take the chunked kernel on RDNA3, which runs the chain as separate ops
+    //                                              H_k  rep    T  seqs  K  replay merged sched
+    test_cases.emplace_back(new test_gdn_prologue(  2,   2,    1,  1,   1, false, false, false));
+    test_cases.emplace_back(new test_gdn_prologue( 16,   2,    1,  1,   1, false, true,  true ));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   2,    3,  2,   1, false, true,  false));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   2,    1,  1,   4, false, true,  true ));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   2,    6,  2,   4, false, false, false));
+    test_cases.emplace_back(new test_gdn_prologue( 16,   2,    1,  1,   9, true,  true,  false));
+    test_cases.emplace_back(new test_gdn_prologue( 16,   2,    1,  1,   9, true,  true,  true ));
+    test_cases.emplace_back(new test_gdn_prologue( 16,   2,    5,  1,   9, true,  true,  true ));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   2,    3,  2,   4, true,  false, false));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   2,    3,  2,   4, true,  true,  true ));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   1,   12,  1,   4, true,  true,  false));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   2,   70,  1,   1, false, true,  true ));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   2,   80,  1,   9, true,  true,  true ));
+    test_cases.emplace_back(new test_gdn_prologue(  4,   2,   80,  1,   9, true,  true,  false));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging

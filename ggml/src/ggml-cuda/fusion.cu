@@ -2438,6 +2438,204 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     return end - i;
 }
 
+// [TAG_GDN_PROLOGUE] upstream #33868 (its prologue half, on our kernel): the inputs of a gated delta net with a single
+// gate, computed by its kernel instead of five launches (the RMS_NORM + SCALE of q and of k, ADD(alpha, dt) -> SOFTPLUS
+// -> MUL(a) -> RESHAPE of the gate, SIGMOID of beta). graph_optimize gathers the chain right in front of the op (see
+// ggml_cuda_gather_gdn_prologue); the nodes keep the order the graph gave them
+struct ggml_cuda_gdn_prologue_chain {
+    ggml_tensor * nodes[9]; // RMS_NORM q, SCALE q, RMS_NORM k, SCALE k, ADD, SOFTPLUS, MUL, RESHAPE, SIGMOID
+};
+
+static bool ggml_cuda_gdn_prologue_chain_of(const ggml_tensor * gdn, ggml_cuda_gdn_prologue_chain & c) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET && gdn->op != GGML_OP_GATED_DELTA_NET_REPLAY) {
+        return false;
+    }
+    ggml_tensor * q = gdn->src[0];
+    ggml_tensor * k = gdn->src[1];
+    ggml_tensor * g = gdn->src[3];
+    ggml_tensor * b = gdn->src[4];
+    if (q->op != GGML_OP_SCALE || q->src[0]->op != GGML_OP_RMS_NORM || k->op != GGML_OP_SCALE || k->src[0]->op != GGML_OP_RMS_NORM ||
+        q == k || g->op != GGML_OP_RESHAPE || g->src[0]->op != GGML_OP_MUL ||
+        b->op != GGML_OP_UNARY || ggml_get_unary_op(b) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    ggml_tensor * mul = g->src[0];
+    ggml_tensor * sp  = mul->src[0];
+    if (sp->op != GGML_OP_UNARY || ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS || sp->src[0]->op != GGML_OP_ADD) {
+        return false;
+    }
+    c = { { q->src[0], q, k->src[0], k, sp->src[0], sp, mul, g, b } };
+    return true;
+}
+
+// the chain at nodes i .. i + 8 and its gated delta net at i + 9; with the cache store of the states when it follows
+static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    constexpr int n = 10;
+    if (i + n > cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * gdn = cgraph->nodes[i + n - 1];
+    ggml_cuda_gdn_prologue_chain c;
+    if (!ggml_cuda_gdn_prologue_chain_of(gdn, c)) {
+        return 0;
+    }
+
+    int     idxs[n];
+    ggml_op ops[n];
+    for (int j = 0; j < n - 1; ++j) {
+        const ggml_tensor * t = cgraph->nodes[i + j];
+        if (std::find(std::begin(c.nodes), std::end(c.nodes), t) == std::end(c.nodes)) {
+            return 0;
+        }
+        idxs[j] = i + j;
+        ops[j]  = t->op;
+    }
+    idxs[n - 1] = i + n - 1;
+    ops[n - 1]  = gdn->op;
+    const int out = i + n - 1;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, &out, 1)) {
+        return 0;
+    }
+
+    ggml_tensor ** nd = c.nodes;
+    const ggml_tensor * q     = nd[0]->src[0];
+    const ggml_tensor * k     = nd[2]->src[0];
+    const ggml_tensor * alpha = nd[4]->src[0];
+    const ggml_tensor * dt    = nd[4]->src[1];
+    const ggml_tensor * a     = nd[6]->src[1];
+    const ggml_tensor * beta  = nd[8]->src[0];
+    const ggml_tensor * v     = gdn->src[2];
+
+    const int64_t S_v      = v->ne[0];
+    const int64_t H        = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+
+    for (const ggml_tensor * t : c.nodes) {
+        if (t->type != GGML_TYPE_F32) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : { q, k, alpha, dt, a, beta }) {
+        if (t == nullptr || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return 0;
+        }
+    }
+
+    // a warp of 32 lanes norms a row of 128 values from float4 loads
+    if (S_v != 128 || q->ne[0] != S_v || !ggml_are_same_shape(q, nd[1]) || !ggml_are_same_shape(k, nd[3]) || !ggml_are_same_stride(q, k) ||
+        (uintptr_t) q->data % 16 != 0 || (uintptr_t) k->data % 16 != 0 || q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || q->nb[3] % 16 != 0 ||
+        ggml_get_op_params_f32(nd[0], 0) != ggml_get_op_params_f32(nd[2], 0) ||
+        ggml_get_op_params_f32(nd[1], 0) != ggml_get_op_params_f32(nd[3], 0) ||
+        ggml_get_op_params_f32(nd[1], 1) != 0.0f || ggml_get_op_params_f32(nd[3], 1) != 0.0f) {
+        return 0;
+    }
+
+    // the gate and beta: one value per v head, alpha read with the strides of beta; dt and a per v head
+    if (nd[7]->ne[0] != 1 || nd[7]->ne[1] != H || nd[7]->ne[2] != n_tokens || nd[7]->ne[3] != n_seqs || !ggml_are_same_shape(nd[7], beta) ||
+        alpha->ne[0] != H || alpha->ne[1] != n_tokens || alpha->ne[2] != n_seqs || alpha->ne[3] != 1 ||
+        !ggml_are_same_shape(alpha, nd[4]) || !ggml_are_same_shape(alpha, nd[6]) ||
+        alpha->nb[0] != beta->nb[1] || alpha->nb[1] != beta->nb[2] || alpha->nb[2] != beta->nb[3] ||
+        !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) || dt->ne[0] != H || ggml_nelements(dt) != H || a->ne[0] != H || ggml_nelements(a) != H) {
+        return 0;
+    }
+
+    if (!ggml_cuda_gated_delta_net_prologue_supported(cuda_ctx->device, gdn) ||
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+        return 0;
+    }
+
+    ggml_cuda_gated_delta_net_prologue pro = {};
+    pro.q        = (const float *) q->data;
+    pro.k        = (const float *) k->data;
+    pro.sq1      = q->nb[1] / sizeof(float);
+    pro.sq2      = q->nb[2] / sizeof(float);
+    pro.sq3      = q->nb[3] / sizeof(float);
+    pro.eps      = ggml_get_op_params_f32(nd[0], 0);
+    pro.qk_scale = ggml_get_op_params_f32(nd[1], 0);
+    pro.beta     = (const float *) beta->data;
+    pro.sb1      = beta->nb[1] / sizeof(float);
+    pro.sb2      = beta->nb[2] / sizeof(float);
+    pro.sb3      = beta->nb[3] / sizeof(float);
+    pro.alpha    = (const float *) alpha->data;
+    pro.dt       = (const float *) dt->data;
+    pro.a        = (const float *) a->data;
+
+    ggml_cuda_gated_delta_net_fused_cache cache;
+    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + n - 1, cache);
+    ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, gdn, skip > 0 ? &cache : nullptr, pro);
+    return n - 1 + skip;
+}
+
+// move the nodes `moved` (sorted) to right before node `end`, the other nodes keep their order; false (nothing moved)
+// when a node that stays in between reads a moved one (upstream #33868)
+static bool ggml_cuda_gather_nodes(ggml_cgraph * cgraph, const std::vector<int> & moved, const int end) {
+    const int start = moved.front();
+
+    std::vector<ggml_tensor *> run, kept;
+    size_t k = 0;
+    for (int j = start; j < end; ++j) {
+        if (k < moved.size() && moved[k] == j) {
+            run.push_back(cgraph->nodes[j]);
+            ++k;
+        } else {
+            kept.push_back(cgraph->nodes[j]);
+        }
+    }
+    if (k != moved.size()) {
+        return false;
+    }
+
+    const auto is_moved = [&](const ggml_tensor * t) {
+        return t && std::find(run.begin(), run.end(), t) != run.end();
+    };
+    for (const ggml_tensor * t : kept) {
+        if (is_moved(t->view_src)) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor * src = t->src[s];
+            if (src && (is_moved(src) || is_moved(src->view_src))) {
+                return false;
+            }
+        }
+    }
+
+    std::copy(kept.begin(), kept.end(), cgraph->nodes + start);
+    std::copy(run.begin(), run.end(), cgraph->nodes + start + kept.size());
+    return true;
+}
+
+// [TAG_GDN_PROLOGUE] the chain of ggml_cuda_try_fuse_gdn_prologue right in front of the gdn at gdn_idx, and what the
+// kernel reads in place of the chain kept allocated until the gdn. Structure only: the same node order for every ubatch
+static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, const int gdn_idx, ggml_backend_graph_optimize_params * params) {
+    ggml_cuda_gdn_prologue_chain c;
+    if (!ggml_cuda_gdn_prologue_chain_of(cgraph->nodes[gdn_idx], c)) {
+        return;
+    }
+    std::vector<int> moved;
+    for (const ggml_tensor * t : c.nodes) {
+        int idx = -1;
+        for (int j = gdn_idx - 1; j >= 0 && j >= gdn_idx - 256 && idx < 0; --j) {
+            if (cgraph->nodes[j] == t) {
+                idx = j;
+            }
+        }
+        if (idx < 0) {
+            return;
+        }
+        moved.push_back(idx);
+    }
+    std::sort(moved.begin(), moved.end());
+    if (!ggml_cuda_gather_nodes(cgraph, moved, gdn_idx)) {
+        return;
+    }
+    ggml_tensor * gdn = cgraph->nodes[gdn_idx];
+    for (ggml_tensor * t : { c.nodes[0]->src[0], c.nodes[2]->src[0], c.nodes[4]->src[0], c.nodes[8]->src[0] }) {
+        params->add_alloc_dep(params->user_data, t->view_src ? t->view_src : t, gdn);
+    }
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // ROCmFPX: bisection aid, GGML_CUDA_FUSE_MASK=<bits> keeps only the selected fusion groups
     static const unsigned fuse_mask0 = [] {
@@ -2461,6 +2659,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 });
         }
         return 0;
+    }
+
+    // [TAG_GDN_PROLOGUE] the q/k norms, gate and beta of a gated delta net in its kernel (first: other fusions take
+    // the chain's RMS_NORM, SCALE, UNARY and MUL nodes)
+    if ((fuse_mask & (1u << 3)) && i + 9 < cgraph->n_nodes &&
+            (cgraph->nodes[i + 9]->op == GGML_OP_GATED_DELTA_NET || cgraph->nodes[i + 9]->op == GGML_OP_GATED_DELTA_NET_REPLAY)) {
+        const int n_fused = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused;
+        }
     }
 
     // [TAG_INKLING_FUSIONS] upstream #33060: Inkling 2's loop controller (decode, up to 8 tokens: the down, gain and
@@ -3603,6 +3811,10 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
     // TODO: consolidate fusion paths in graph_optimize and graph_compute
     ggml_cuda_set_device(cuda_ctx->device);
+    // [TAG_GDN_PROLOGUE] first, so the passes below see the final order
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+    }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
             continue;
