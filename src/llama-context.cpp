@@ -3403,8 +3403,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // vanilla #32807 (5bacb7c86) returns false here for every LLM_ARCH_INKLING2_LOOP weight; [TAG_SHARED_EXPERT_COPY]
-    // below copies whole only the tensors that several MUL_MAT_IDs read (the looped layers), any architecture
+    // vanilla #32807 (5bacb7c86) returns false here for every LLM_ARCH_INKLING2_LOOP weight, and #33256 (759d43c1e)
+    // for n_copies > 1; [TAG_SHARED_EXPERT_COPY] below copies whole only the tensors that several MUL_MAT_IDs read
 
     const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
@@ -3416,8 +3416,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     const llama_expert_handoff * ehu = lctx->get_expert_handoff();
 
-    // [TAG_SHARED_EXPERT_COPY] the scheduler makes one copy of a host weight per graph, filled before the first split
-    // that reads it; a later split that reads the same weight finds the copy as it is. Inkling's looped layers run
+    // [TAG_SHARED_EXPERT_COPY] with n_copies 1 each split has its own copy of a host weight (#33256); with the graph
+    // input ring (n_copies > 1) the scheduler makes one copy per graph, filled before the first split that reads it,
+    // and a later split that reads the same weight finds the copy as it is. Inkling's looped layers run
     // their experts three times per token with three different routings, so a copy of only the experts routed by the
     // first reader left the others as whatever the compute buffer held (NaN logits with experts in RAM + op offload).
     // A copy that more than one MUL_MAT_ID of the graph reads is copied whole, once
