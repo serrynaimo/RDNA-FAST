@@ -6678,10 +6678,11 @@ struct test_gdn_prologue : public test_case {
         const int64_t D   = S*S*H;
         const float   eps = 1e-6f;
 
+        // only the tensors the graph reads: with sched the scheduler allocates the graph's tensors, not the context's
         ggml_tensor * conv  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, (2*H_k + H)*S, T, n_seqs);
-        ggml_tensor * ba    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*H, T*n_seqs);
-        ggml_tensor * am    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T*n_seqs);
-        ggml_tensor * bm    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T*n_seqs);
+        ggml_tensor * ba    = merged ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*H, T*n_seqs) : nullptr;
+        ggml_tensor * am    = merged ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T*n_seqs);
+        ggml_tensor * bm    = merged ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T*n_seqs);
         ggml_tensor * dt    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
         ggml_tensor * a     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
         ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, n_seqs);

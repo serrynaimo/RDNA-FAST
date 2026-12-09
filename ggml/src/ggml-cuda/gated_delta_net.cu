@@ -63,12 +63,15 @@ struct gdn_prologue_args {
     float         qk_scale = 1.0f;    // of the scale after it
 };
 
-// the scale of rms_norm for a row of 128 values on a warp of 32 lanes, four consecutive values per lane
+// the scale of rms_norm for a row of 128 values on a warp of 32 lanes, four consecutive values per lane: rms_norm_f32's
+// 32-thread vec path (block_reduce = warp_reduce_sum, every lane gets the same sum), bit for bit. Not gdn_warp_reduce_sum:
+// its DPP steps add lanes 16 apart first, warp_reduce_sum adds neighbours first, and the sums round differently
+// (12-09 w1: KLD at ub 32 Qwen4 +0.0011, Swift +0.0008)
 static __device__ __forceinline__ float gdn_rms_norm_scale128(const float * row, const int lane, const float eps) {
     const float4 x = ((const float4 *) row)[lane];
     float tmp = 0.0f;
     tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
-    tmp = gdn_warp_reduce_sum<32>(tmp);
+    tmp = warp_reduce_sum<32>(tmp);
     return rsqrtf(tmp / 128 + eps);
 }
 
