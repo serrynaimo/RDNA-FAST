@@ -5823,6 +5823,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const bool    identity;
     const bool    gated;
     const bool    merged;
+    const bool    gate_prescaled;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5830,17 +5831,17 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, merged);
+        return VARS_TO_STR6(n_embd, n_tokens, identity, gated, merged, gate_prescaled);
     }
 
-    // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
+    // gated: post = 2*sigmoid(post/hc) if gate_prescaled, else post = 2*sigmoid(post), so backends can fuse the chain
     // merged: post/hc is a column view of a scaled wider matmul output (qwen4exp merged down/inject weights),
     // so the chain starts at the SIGMOID and reads a strided input
     bool run_whole_graph() override { return gated; }
 
     test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false,
-            bool merged = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), merged(merged) {}
+            bool merged = false, bool gate_prescaled = true)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), merged(merged), gate_prescaled(gate_prescaled) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -5862,7 +5863,8 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
             ggml_set_name(post, "post");
 
             if (gated) {
-                post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 1.0f / (float) hc)), 2.0f);
+                ggml_tensor * gate_in = gate_prescaled ? ggml_scale(ctx, post, 1.0f / (float) hc) : post;
+                post = ggml_scale(ctx, ggml_sigmoid(ctx, gate_in), 2.0f);
             }
         }
 
@@ -12799,6 +12801,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 6, true, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 512, true, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, false));   // sigmoid -> scale gate chain
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, false, false));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 21, true, true, false, false)); // Qwen4-35B-A3B prompt
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 1, true, true, false, false));  // Qwen4-35B-A3B decode
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
