@@ -752,6 +752,7 @@ struct common_params {
     bool models_api_loopback_only = false; // router: model management (load/unload/download/reload) only from loopback
     std::string models_default = "";    // router: model for requests whose "model" is missing or unknown ("" = reject them)
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+    std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
 
     bool log_json = false;
 
