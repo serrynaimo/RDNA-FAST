@@ -17,5 +17,5 @@ void main() {
     }
 
     // p.param1 = fill value
-    data_d[i] = D_TYPE(p.param1);
+    data_d[i] = FLOAT_TO_D(p.param1);
 }
