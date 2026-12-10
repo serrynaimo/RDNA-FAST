@@ -1382,7 +1382,7 @@ void server_models::load_models() {
         // find running models whose source was removed or whose preset changed
         std::vector<std::string> to_unload;
         for (const auto & [name, inst] : mapping) {
-            if (!inst.meta.is_running() || inst.meta.is_pinned()) continue;
+            if (!inst.meta.is_running() || inst.meta.is_spawned()) continue;
             auto it = final_presets.find(name);
             if (it == final_presets.end()) {
                 to_unload.push_back(name); // removed from source
@@ -1415,7 +1415,7 @@ void server_models::load_models() {
             } else if (it->second.meta.status == SERVER_MODEL_STATUS_DOWNLOADED) {
                 // download finished, safe to erase
                 it = mapping.erase(it);
-            } else if (it->second.meta.is_pinned() && it->second.meta.is_running()) {
+            } else if (it->second.meta.is_spawned() && (it->second.meta.is_running() || it->second.meta.evicted)) {
                 ++it; // started by a spawn request, not from a source
             } else if (final_presets.find(it->first) == final_presets.end()) {
                 SRV_INF("(reload) removing model name=%s (no longer in source)\n", it->first.c_str());
@@ -1427,6 +1427,7 @@ void server_models::load_models() {
 
         // update presets for non-running models still in source
         for (auto & [name, inst] : mapping) {
+            if (inst.meta.evicted) continue; // a spawned model the scheduler evicted keeps its entry
             auto it = final_presets.find(name);
             if (inst.meta.is_running()) {
                 // [TAG_MODEL_PRESET] its options are unchanged (else it was unloaded above), but a source option the
@@ -1446,7 +1447,7 @@ void server_models::load_models() {
             }
             inst.meta.preset      = std::move(next);
             inst.meta.preset_base = it->second;
-            if (inst.meta.is_pinned()) {
+            if (inst.meta.is_spawned()) {
                 // a spawned model that exited and is in a source now, for ex. the -hf it downloaded
                 inst.meta.source = get_source(name);
                 inst.meta.spawn_cwd.clear();
@@ -1693,6 +1694,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
     inst.meta.status      = SERVER_MODEL_STATUS_LOADING;
     inst.meta.loaded_info = json{};
     inst.meta.last_used   = ggml_time_ms();
+    inst.meta.evicted     = false;
 
     if (inst.meta.port <= 0) {
         throw std::runtime_error("failed to get a port number");
@@ -1819,7 +1821,9 @@ void server_models::on_child_exit(const std::string & name, const std::shared_pt
             inst.log->close();
         }
         // the name goes back to the entry the spawned model shadowed, before the status is broadcast
-        if (role == SERVER_ROLE_INSTANCE && inst.shadow.has_value()) {
+        if (inst.meta.evicted) {
+            SRV_INF("spawned model name=%s was evicted, keeping its entry\n", name.c_str());
+        } else if (role == SERVER_ROLE_INSTANCE && inst.shadow.has_value()) {
             SRV_INF("spawned model name=%s exited, restoring the %s entry\n",
                 name.c_str(), server_model_source_to_string(inst.shadow->source).c_str());
             inst.meta = std::move(*inst.shadow);
@@ -1972,7 +1976,7 @@ std::string server_models::spawn(const spawn_options & opts) {
     // a spawned model that took the name of a listed one gives it back when it exits
     std::optional<server_model_meta> shadow;
     if (it != mapping.end()) {
-        shadow = it->second.meta.is_pinned() ? it->second.shadow : std::optional<server_model_meta>(it->second.meta);
+        shadow = it->second.meta.is_spawned() ? it->second.shadow : std::optional<server_model_meta>(it->second.meta);
     }
 
     server_model_meta meta;
@@ -2008,7 +2012,7 @@ std::string server_models::spawn(const spawn_options & opts) {
         // nothing started: give the name back
         std::lock_guard<std::mutex> lk_err(mutex);
         auto it_err = mapping.find(name);
-        if (it_err != mapping.end() && it_err->second.meta.is_pinned() && !it_err->second.meta.is_running()) {
+        if (it_err != mapping.end() && it_err->second.meta.is_spawned() && !it_err->second.meta.is_running()) {
             if (it_err->second.shadow.has_value()) {
                 it_err->second.meta = std::move(*it_err->second.shadow);
                 it_err->second.shadow.reset();
@@ -2508,9 +2512,6 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
             if (should_stop && should_stop()) {
                 // if a model was evicted for us, the free slot goes to the next waiter
                 throw std::runtime_error("request cancelled while waiting for model name=" + name);
-            }
-            if (queued && status == SERVER_MODEL_STATUS_UNLOADED && sched->starved(lk, name)) {
-                throw std::runtime_error("model limit reached, the running models were started by the service and are never unloaded");
             }
 
             // our turn: our model is at the head, and a slot really did free up
