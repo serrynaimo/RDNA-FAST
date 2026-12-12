@@ -51,7 +51,7 @@ void llama_model_cohere_asr_v2::load_arch_tensors(llama_model_loader &) {
 
 // decoder
 template <>
-llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_cohere_asr_v2::graph<false>::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     const float   kq_scale    = 1.0f / sqrtf(float(n_embd_head));
 
@@ -81,11 +81,13 @@ llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) 
 
             Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
             Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
-            Qcur = build_rope(Qcur, inp_pos, il);
-            Kcur = build_rope(Kcur, inp_pos, il);
+            Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);
+            Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);
 
             cur = build_attn(inp_attn_self,
-                    layer.wo, nullptr,
+                    layer.wo, nullptr, nullptr,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
         }
         ggml_tensor * inpCA = ggml_add(ctx0, cur, inpL);
@@ -109,7 +111,7 @@ llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) 
             cb(Kcur, "Kcur_cross", il);
 
             cur = build_attn(inp_attn_cross,
-                    layer.wo_cross, nullptr,
+                    layer.wo_cross, nullptr, nullptr,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "kqv_out_cross", il);
         }
@@ -124,9 +126,9 @@ llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) 
         cb(cur, "ffn_norm", il);
 
         cur = build_ffn(cur,
-                layer.ffn_up,   NULL,
-                layer.ffn_gate, NULL,
-                layer.ffn_down, NULL,
+                layer.ffn_up,   NULL, NULL,
+                layer.ffn_gate, NULL, NULL,
+                layer.ffn_down, NULL, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
@@ -151,7 +153,7 @@ llama_model_cohere_asr_v2::graph<false>::graph(const llm_graph_params & params) 
 
 // encoder: the input embeddings are already the encoder output
 template <>
-llama_model_cohere_asr_v2::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_cohere_asr_v2::graph<true>::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_inp_embd(model.tok_embd);
 
     // copy, so the output is a graph node and not an input
@@ -165,10 +167,10 @@ llama_model_cohere_asr_v2::graph<true>::graph(const llm_graph_params & params) :
 std::unique_ptr<llm_graph_context> llama_model_cohere_asr_v2::build_arch_graph(const llm_graph_params & params) const {
     switch (params.gtype) {
         case LLM_GRAPH_TYPE_ENCODER:
-            return std::make_unique<graph<true>>(params);
+            return std::make_unique<graph<true>>(*this, params);
         case LLM_GRAPH_TYPE_DEFAULT:
         case LLM_GRAPH_TYPE_DECODER:
-            return std::make_unique<graph<false>>(params);
+            return std::make_unique<graph<false>>(*this, params);
         default:
             GGML_ABORT("invalid graph type");
     };
