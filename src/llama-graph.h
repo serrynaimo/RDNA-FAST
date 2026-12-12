@@ -1666,7 +1666,8 @@ struct llm_graph_context {
     // logits
     //
 
-    void build_logits() const;
+    // has_dense: the model has the dense output modules of an embedding model (see build_dense_out)
+    void build_logits(bool has_dense) const;
 
     //
     // sampling (backend sampling)

@@ -5068,10 +5068,9 @@ void llm_graph_context::build_pooling(
     ggml_build_forward_expand(gf, cur);
 }
 
-void llm_graph_context::build_logits() const {
+void llm_graph_context::build_logits(bool has_dense) const {
     // a pooled embeddings context outputs one vector per sequence, so its graph skips the LM head
     // the dense modules mark an embedding model: its outputs are the projected rows, see build_dense_out()
-    const bool has_dense = model.dense_2_out_layers || model.dense_2_out_layers_b || model.dense_3_out_layers;
     if (cparams.embeddings && (pooling_type != LLAMA_POOLING_TYPE_NONE || has_dense)) {
         res->t_logits = nullptr;
     }
