@@ -2690,8 +2690,8 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     }
 
     const bool x_in_place = x->data == dst->data && x->nb[1] == dst->nb[1];
-    if ((!x_in_place && ggml_cuda_tensors_overlap(x, dst)) || ggml_cuda_tensors_overlap(scale_in, dst) ||
-        ggml_cuda_tensors_overlap(base, dst)) {
+    if ((!x_in_place && ggml_cuda_inkling_overlap(x, dst)) || ggml_cuda_inkling_overlap(scale_in, dst) ||
+        ggml_cuda_inkling_overlap(base, dst)) {
         return 0;
     }
 
