@@ -1410,9 +1410,14 @@ struct llama_expert_handoff::impl {
             // the host experts this node reads: the tensor itself (not yet split), or the one the scheduler copies
             const ggml_tensor * w = node->src[0];
             if (!eh_is_host_weight(w)) {
+                // copy names: "<backend>#<name>#<copy>", or "s<split>#<backend>#<name>" for a host weight's own copy in
+                // one split (#33256, n_copies 1)
                 const char * a = strchr(w->name, '#');
                 const char * b = strrchr(w->name, '#');
-                const auto   f = a != nullptr && b > a ? by_name.find(std::string(a + 1, b)) : by_name.end();
+                auto f = a != nullptr && b > a ? by_name.find(std::string(a + 1, b)) : by_name.end();
+                if (f == by_name.end() && w->name[0] == 's' && b != nullptr) {
+                    f = by_name.find(std::string(b + 1));
+                }
                 if (f == by_name.end()) {
                     continue; // the cache's banks, or a tensor of another kind
                 }
