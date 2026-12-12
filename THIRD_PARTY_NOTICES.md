@@ -45,12 +45,14 @@ the sources and pins of the llama.cpp ones in `vendor/`.
   - Copyright notice in this checkout: `Copyright (c) 2013-2025 Niels Lohmann`
   - Used for: JSON parsing and output
 
-- `stb_image`
-  - Source: https://github.com/nothings/stb, version 2.30 (`vendor/stb/stb_image.h`)
-  - License: MIT or public domain (Unlicense), at the user's choice; the text is at the
-    end of the file
-  - Copyright notice in this checkout: `Copyright (c) 2017 Sean Barrett`
-  - Used for: image decoding for multimodal input (`tools/mtmd`)
+- `Wuffs`
+  - Source: https://github.com/google/wuffs-mirror-release-c, version 0.4.0-alpha.12
+    (commit `c55c7ceba7ef`, `vendor/wuffs/wuffs-v0.4.c`, only the modules mtmd uses)
+  - License: MIT and Apache-2.0, both apply
+  - License files: `vendor/wuffs/LICENSE`, `licenses/LICENSE-wuffs` (the binaries compile it in)
+  - Copyright notice in this checkout: `Copyright 2017 The Wuffs Authors`
+  - Used for: image decoding for multimodal input (`tools/mtmd`; replaced `stb_image`
+    with upstream #34268)
 
 - `miniaudio`
   - Source: https://github.com/mackron/miniaudio, version 0.11.26 (commit `877ea4a7c260`,
