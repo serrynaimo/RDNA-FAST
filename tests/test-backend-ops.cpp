@@ -1211,6 +1211,11 @@ struct test_case {
         return build_graph(ctx);
     }
 
+    static bool is_htp_backend(ggml_backend_t backend) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return reg && strcmp(ggml_backend_reg_name(reg), "HTP") == 0;
+    }
+
     virtual double max_nmse_err() {
         return 1e-7;
     }
@@ -5832,7 +5837,6 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    identity;
     const bool    gated;
-    const bool    merged;
     const bool    gate_prescaled;
     const ggml_type type;
     const bool    merged;
