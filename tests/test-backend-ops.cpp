@@ -5832,6 +5832,53 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// ROCmFPX [TAG_HC_Q8P] Qwen4's hyper-connection mix at decode as build_hc_mix makes it (merged down-inject weights,
+// fused gated pre): the down-inject product, SCALE 1/hc, SILU of the lo view, the up product, DSV4_HC_PRE; the output
+// holds the mean and the inject rows. The CUDA backend runs the two products with their elementwise ops in two kernels.
+struct test_hc_q8p_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t hc;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_Q8P_MIX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, hc, n_lo, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; } // the CPU takes the activations as Q8_0, the CUDA kernels as F32
+
+    test_hc_q8p_mix(int64_t n_embd = 2048, int64_t hc = 4, int64_t n_lo = 256, int64_t n_tokens = 1)
+        : n_embd(n_embd), hc(hc), n_lo(n_lo), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc_dim = hc*n_embd;
+        ggml_tensor * xn = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc_dim, n_tokens);
+        ggml_set_name(xn, "xn");
+        ggml_tensor * w_di = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc_dim, n_lo + hc);
+        ggml_set_name(w_di, "w_down_inject");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, hc_dim);
+        ggml_set_name(w_up, "w_up");
+
+        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_di, xn), 1.0f/(float) hc);
+        ggml_tensor * lo        = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
+        ggml_tensor * inject    = ggml_view_2d(ctx, lo_inject, hc, n_tokens, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        lo = ggml_silu(ctx, lo);
+        ggml_tensor * gate  = ggml_mul_mat(ctx, w_up, lo);
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/(float) hc);
+        ggml_tensor * out = ggml_concat(ctx, mixed, ggml_cont(ctx, inject), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -12974,6 +13021,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, false, GGML_TYPE_BF16));
+    // ROCmFPX [TAG_HC_Q8P] Qwen4's shapes (1 and 2 tokens: the fused kernels), a small one, 3 tokens (separate ops)
+    for (int64_t nt : {1, 2, 3}) {
+        test_cases.emplace_back(new test_hc_q8p_mix(2048, 4, 256, nt));
+        test_cases.emplace_back(new test_hc_q8p_mix(256, 4, 64, nt));
+    }
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true,  GGML_TYPE_BF16));
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
@@ -14676,6 +14728,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  2048, n, 2048, std::array<int64_t, 2>{1, 1}, std::array<int64_t, 2>{1, 1}));
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  2048, n, 4064, std::array<int64_t, 2>{1, 1}, std::array<int64_t, 2>{1, 1}));
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32,  2048, n, 4096, std::array<int64_t, 2>{1, 1}, std::array<int64_t, 2>{1, 1}));
+        }
+    }
+
+    // ROCmFPX [TAG_Q8_PAIRS] Qwen4-35B-A3B's Q8_0 products at decode (rows x K): the hyper-connection up 8192 x 256 and
+    // down-inject 260 x 8192 (no whole block of rows), the shared expert 512 x 2048 / 2048 x 512, attention q 8192 x 2048,
+    // ssm_out 2048 x 4096, beta/alpha 64 x 2048; then an odd block count (the kernel before the pairs) at 260 rows (MMVQ)
+    for (int n : {1, 2, 3}) {
+        for (const auto & mk : std::vector<std::pair<int, int>>{ {8192, 256}, {260, 8192}, {512, 2048}, {2048, 512}, {8192, 2048},
+                {2048, 4096}, {64, 2048}, {2048, 96}, {260, 96} }) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, std::array<int64_t, 2>{1, 1}, std::array<int64_t, 2>{1, 1}));
         }
     }
 

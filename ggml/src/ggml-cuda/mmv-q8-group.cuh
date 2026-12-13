@@ -19,3 +19,11 @@ void ggml_cuda_mul_mat_q8_f32_group(ggml_backend_cuda_context & ctx, ggml_tensor
 int ggml_cuda_q8_group_reorder(int cc, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 // graph_compute: the products from node i on that run as one launch; returns the nodes to skip (0: none grouped)
 int ggml_cuda_try_q8_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
+
+// [TAG_HC_Q8P] Qwen4's hyper-connection products at decode (1-2 columns) with their elementwise ops in one kernel:
+// the down-inject product, its SCALE and the SILU of the lo view of that (scale = SCALE node, silu = SILU node) ...
+bool ggml_cuda_hc_down_silu_ok(int cc, const ggml_tensor * mm, const ggml_tensor * scale, const ggml_tensor * silu);
+void ggml_cuda_hc_down_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * scale, ggml_tensor * silu);
+// ... and the up product with the gated stream mean (pre = DSV4_HC_PRE node, gated, its gate the product)
+bool ggml_cuda_hc_up_pre_ok(int cc, const ggml_tensor * mm, const ggml_tensor * pre);
+void ggml_cuda_hc_up_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre);

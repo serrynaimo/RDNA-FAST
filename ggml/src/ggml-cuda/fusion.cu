@@ -2699,6 +2699,49 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// [TAG_HC_Q8P] Qwen4's hyper-connection mix at decode: the down-inject product with its SCALE and the SILU of the lo
+// view, and the up product with the gated stream mean (DSV4_HC_PRE); views and reshapes between them are no-ops
+static int ggml_cuda_try_fuse_hc_q8p(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    ggml_tensor * mm = cgraph->nodes[i];
+    const auto next_op = [cgraph](int j) {
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        return j;
+    };
+    if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE) {
+        ggml_tensor * sc = cgraph->nodes[i + 1];
+        const int j = next_op(i + 2);
+        if (j < cgraph->n_nodes && j <= i + 6 && ggml_node_has_n_uses(cgraph, i, 1) &&
+                ggml_cuda_hc_down_silu_ok(cc, mm, sc, cgraph->nodes[j])) {
+            const int outs[] = { i + 1, j };
+            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, outs, 2)) {
+                ggml_cuda_hc_down_silu(*cuda_ctx, mm, sc, cgraph->nodes[j]);
+                return j - i;
+            }
+        }
+    }
+    {
+        const int j = next_op(i + 1);
+        if (j < cgraph->n_nodes && j <= i + 4 && cgraph->nodes[j]->op == GGML_OP_DSV4_HC_PRE &&
+                ggml_node_has_n_uses(cgraph, i, 1) && ggml_cuda_hc_up_pre_ok(cc, mm, cgraph->nodes[j])) {
+            // the gate view (a reshape of the product) is used by the stream mean alone: the product is never written
+            const ggml_tensor * g = cgraph->nodes[j]->src[1];
+            bool ok = g == mm;
+            for (int k = i + 1; k < j && !ok; ++k) {
+                ok = cgraph->nodes[k] == g && ggml_node_get_use_count(cgraph, k) == 1 && !(g->flags & GGML_TENSOR_FLAG_OUTPUT);
+            }
+            const int outs[] = { j };
+            if (ok && ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, outs, 1)) {
+                ggml_cuda_hc_up_pre(*cuda_ctx, mm, cgraph->nodes[j]);
+                return j - i;
+            }
+        }
+    }
+    return 0;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     // ROCmFPX: bisection aid, GGML_CUDA_FUSE_MASK=<bits> keeps only the selected fusion groups
     static const unsigned fuse_mask0 = [] {
@@ -2745,6 +2788,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // [TAG_KV_ROT_STORE] the norm, Hadamard rotation and cache store of Q, K and V with a rotated cache
     if (node->op == GGML_OP_MUL || node->op == GGML_OP_L2_NORM || node->op == GGML_OP_RMS_NORM) {
         const int n_fused = ggml_cuda_try_fuse_kv_rot_store(cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
+    // [TAG_HC_Q8P] (GGML_CUDA_FUSE_MASK bit 7)
+    if ((fuse_mask & (1u << 7)) && node->op == GGML_OP_MUL_MAT) {
+        const int n_fused = ggml_cuda_try_fuse_hc_q8p(cuda_ctx, cgraph, i);
         if (n_fused > 0) {
             return n_fused;
         }
