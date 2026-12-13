@@ -391,6 +391,9 @@ struct llama_expert_handoff::impl {
         size_t  slot_bytes = 0;             // one expert in all tensors
         int32_t n_slots    = 0;
         int32_t n_expert   = 0;
+        // [TAG_EH_FULL] the cache holds every expert of the group's layers: fill() puts them in (layer, expert) order, so
+        // each layer's experts are a contiguous run of the banks in expert order, read in place (use() is false)
+        bool    full       = false;
     };
 
     struct layer {
@@ -412,6 +415,7 @@ struct llama_expert_handoff::impl {
         int32_t il;
         int32_t ip;
         ggml_tensor * cached;
+        ggml_tensor * resident = nullptr; // [TAG_EH_FULL] the layer's experts in expert order, when its group is full
     };
 
     const llama_model & model;
@@ -703,7 +707,8 @@ struct llama_expert_handoff::impl {
                 LLAMA_LOG_WARN("%s: the expert cache is smaller than the MTP draft layer; it gets %d slots anyway\n", __func__, forced);
                 g.n_slots = forced;
             }
-            devices[g.id].n_tensors += g.ref.size()*(1 + g.layers.size()) + g.layers.size();
+            g.full = g.n_slots == max_slots;
+            devices[g.id].n_tensors += g.ref.size()*(1 + g.layers.size()*(g.full ? 2 : 1)) + g.layers.size();
         }
 
         for (const group & g : groups) {
@@ -745,7 +750,16 @@ struct llama_expert_handoff::impl {
                         ggml_view_3d(gctx, bank, bank->ne[0], bank->ne[1], g.n_slots + 1, bank->nb[1], bank->nb[2], 0) :
                         ggml_view_2d(gctx, bank, bank->ne[0], g.n_slots + 1, bank->nb[1], 0);
                     ggml_format_name(cached, "expert_cache.%s", l.experts[ip]->name);
-                    bindings[l.experts[ip]] = { il, (int32_t) ip, cached };
+                    ggml_tensor * resident = nullptr;
+                    if (g.full) {
+                        // the slots before this layer's: every expert of the group's earlier layers
+                        const int64_t base = (int64_t) std::count_if(g.layers.begin(), g.layers.end(), [&](int32_t o) { return o < il; })*g.n_expert;
+                        resident = ggml_n_dims(l.experts[ip]) >= 3 ?
+                            ggml_view_3d(gctx, bank, bank->ne[0], bank->ne[1], g.n_expert, bank->nb[1], bank->nb[2], base*bank->nb[2]) :
+                            ggml_view_2d(gctx, bank, bank->ne[0], g.n_expert, bank->nb[1], base*bank->nb[1]);
+                        ggml_format_name(resident, "expert_resident.%s", l.experts[ip]->name);
+                    }
+                    bindings[l.experts[ip]] = { il, (int32_t) ip, cached, resident };
                     by_name[l.experts[ip]->name] = l.experts[ip]; // [TAG_EH_COPY_ENGINE]
                 }
                 l.slot_map = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 1, g.n_expert);
@@ -1258,6 +1272,9 @@ struct llama_expert_handoff::impl {
     bool use(int32_t il, int64_t n_tokens, const llama_expert_handoff_form & form) const {
         if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0 || n_tokens <= 0 || n_tokens > dims.max_tokens) {
             return false;
+        }
+        if (groups[layers[il].ig].full) {
+            return false; // [TAG_EH_FULL] the graph reads the layer's experts in place
         }
         if (form.act < 0) {
             return false;
@@ -2007,6 +2024,11 @@ ggml_tensor * llama_expert_handoff::slot_map(int32_t il) const {
 ggml_tensor * llama_expert_handoff::get_experts(const ggml_tensor * w) const {
     const auto it = pimpl->bindings.find(w);
     return it != pimpl->bindings.end() ? it->second.cached : nullptr;
+}
+
+ggml_tensor * llama_expert_handoff::get_resident(const ggml_tensor * w) const {
+    const auto it = pimpl->bindings.find(w);
+    return it != pimpl->bindings.end() ? it->second.resident : nullptr;
 }
 
 ggml_expert_handoff_params llama_expert_handoff::params(int32_t il) const {

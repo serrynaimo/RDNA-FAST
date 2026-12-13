@@ -192,6 +192,8 @@ Scale a file first if its share of the mix should be smaller than its raw counts
   VRAM give their RAM slots to the ones that left it, so a long prompt finds nearly every expert in VRAM or RAM.
 - **Prompts.** Short prompts take the same path when the CPU is sooner. Longer ones stream every expert the VRAM cache
   misses to the GPU while earlier layers compute, from the RAM copy where it holds them.
+- **Models that fit.** When the VRAM cache holds every expert, the layers read it in place like ordinary weights: no
+  CPU steps, no uploads for prompts. `--expert-cache auto` is then as fast as loading the model onto the card.
 
 ## Streaming from the SSD
 

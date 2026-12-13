@@ -1873,7 +1873,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the expert handoff's VRAM cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
+        ggml_mul_mat_id(ctx0, build_resident_experts(w), cur_mm, ids) :
         ggml_mul_mat_id(ctx0, build_cached_experts(w), cur_mm, slots);
 
     if (prec_policy) {
@@ -2624,6 +2624,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
+    // the views of the experts (the handoff's cache, or a full cache read in place) go into the graph before the products:
+    // between the gate and up products a view breaks the adjacency their fusion with the GLU needs
+    for (ggml_tensor * we : { up_exps, gate_exps, gate_up_exps, down_exps }) {
+        ggml_tensor * v = we == nullptr ? nullptr : slots != nullptr ? build_cached_experts(we) : build_resident_experts(we);
+        if (v != nullptr && v != we) {
+            ggml_build_forward_expand(gf, v);
+        }
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2647,7 +2656,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (gate_up_exps_b) {
             gate_up = slots ? ggml_add_id(ctx0, gate_up, build_cached_experts(gate_up_exps_b), slots) // [TAG_EXPERT_HANDOFF] zero at the miss slot
-                          : ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts);
+                          : ggml_add_id(ctx0, gate_up, build_resident_experts(gate_up_exps_b), selected_experts);
             cb(gate_up, "ffn_moe_gate_up_biased", il);
         }
 
@@ -2667,7 +2676,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (up_exps_b) {
             up = slots ? ggml_add_id(ctx0, up, build_cached_experts(up_exps_b), slots) // [TAG_EXPERT_HANDOFF] zero at the miss slot
-                          : ggml_add_id(ctx0, up, up_exps_b, selected_experts);
+                          : ggml_add_id(ctx0, up, build_resident_experts(up_exps_b), selected_experts);
             cb(up, "ffn_moe_up_biased", il);
         }
 
@@ -2684,7 +2693,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (gate_exps_b) {
             cur = slots ? ggml_add_id(ctx0, cur, build_cached_experts(gate_exps_b), slots) // [TAG_EXPERT_HANDOFF] zero at the miss slot
-                          : ggml_add_id(ctx0, cur, gate_exps_b, selected_experts);
+                          : ggml_add_id(ctx0, cur, build_resident_experts(gate_exps_b), selected_experts);
             cb(cur, "ffn_moe_gate_biased", il);
         }
     }
@@ -2801,7 +2810,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     if (down_exps_b) {
         experts = slots ? ggml_add_id(ctx0, experts, build_cached_experts(down_exps_b), slots) // [TAG_EXPERT_HANDOFF] zero at the miss slot
-                          : ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+                          : ggml_add_id(ctx0, experts, build_resident_experts(down_exps_b), selected_experts);
         cb(experts, "ffn_moe_down_biased", il);
     }
 
@@ -2881,6 +2890,16 @@ ggml_tensor * llm_graph_context::build_cached_experts(ggml_tensor * w) const {
         }
     }
     return nullptr;
+}
+
+// [TAG_EH_FULL] the experts w as the device holds them when the expert cache holds all of them (the host copy otherwise)
+ggml_tensor * llm_graph_context::build_resident_experts(ggml_tensor * w) const {
+    if (expert_handoff != nullptr && w != nullptr) {
+        if (ggml_tensor * t = expert_handoff->get_resident(w)) {
+            return t;
+        }
+    }
+    return w;
 }
 
 // input embeddings with optional lora

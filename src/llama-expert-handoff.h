@@ -69,6 +69,8 @@ public:
     ggml_tensor *  slot_map(int32_t il) const;                // I32 [1, n_expert] on that GPU
     ggml_tensor *  get_experts(const ggml_tensor * w) const;  // the cache view used in place of the host experts w
                                                               // (also of their biases: [n, n_slots + 1], zeros at the miss slot)
+    ggml_tensor *  get_resident(const ggml_tensor * w) const; // [TAG_EH_FULL] w's experts in expert order when the cache holds
+                                                              // all of them, read in place of the host experts (NULL otherwise)
 
     // what the send and join ops of layer il need
     ggml_expert_handoff_params params(int32_t il) const;

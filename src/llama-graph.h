@@ -1373,6 +1373,7 @@ struct llm_graph_context {
 
     // [TAG_EXPERT_HANDOFF] the expert handoff's VRAM cache view used in place of the host experts w
     ggml_tensor * build_cached_experts(ggml_tensor * w) const;
+    ggml_tensor * build_resident_experts(ggml_tensor * w) const; // [TAG_EH_FULL]
 
     //
     // inputs
