@@ -102,7 +102,7 @@ VRAM, Gemma 4 with half its experts on the CPU has a KL divergence of about 0.08
 - **Prompt batches of 4096 tokens for Qwen4, 2048 for Flash-Next.** Every prompt batch uploads the experts the VRAM
   cache misses, so bigger batches need fewer uploads: Qwen4 35B-A3B read prompts 42-47% faster at `-ub 2048` than at
   1024, with answers within 4%. A bigger batch also makes the compute buffer bigger, but the experts of whole layers
-  live in the part of it that only prompts use (see [How it works](#how-it-works)): LuceQwen4 at `-ub 4096` reads
+  live in the part of it that only prompts use (see [How it works](#how-it-works)): Qwen4's Q4_K_XL at `-ub 4096` reads
   prompts 8-16% faster than at 2048 and answers 4% faster. Flash-Next's answers and prompts got slower at 4096 on
   v1.2.5; keep it at 2048.
 - **Workers.** Lower `--pool-workers` only if other CPU-heavy programs share the machine.
@@ -199,7 +199,8 @@ Scale a file first if its share of the mix should be smaller than its raw counts
 - **The compute buffer's idle part.** The compute buffer is sized for a full prompt batch at full depth, but answers
   use a few MiB of it. Whole layers of experts live in the rest; a prompt batch that needs the space uploads those
   layers from the RAM copy, which holds all their experts, and a thread copies them back once it has run (1 GB in
-  0.1 s). With LuceQwen4 at `-ub 4096`, nearly four layers live there and 67% of the experts stay in VRAM instead of 62%.
+  0.1 s). With Qwen4's Q4_K_XL at `-ub 4096`, nearly four layers live there and 67% of the experts stay in VRAM instead
+  of 62%.
   This needs a RAM copy with room for every expert the VRAM cache misses; where RAM runs out first, as with Flash-Next
   on 32 GB, the layers stay in the regular cache.
 

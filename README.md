@@ -87,6 +87,8 @@ value; this runtime on Lucebox's LuceQwen4-35B-Fast UD-Q4_K_XL (36.2 GB, a
 fine-tune of Qwen4 35B-A3B in the tensor types of Unsloth's UD-Q4_K_XL), LM
 Studio on Unsloth's UD-Q4_K_M (35.2 GB). Every request of the session writes
 its full token count, so the fine-tune's shorter thinking does not shorten it.
+The recipe now runs UkisAI's Swift-Qwen4-35B-A3B in the same tensor types, at
+the same speed.
 LM Studio is its ROCm llama.cpp runtime 2.86.0 with batch 2048 / 1024 and
 30% of the expert layers on the CPU, its fastest setting on this machine: with
 fewer the model spills out of VRAM, its MoE expert cache fits in RAM only beside
@@ -97,13 +99,13 @@ status page's **Run bench**. The edit row is the text copy boost, n-gram
 drafting, the best of three edits; LM Studio's settings offer no n-gram
 drafting.</sub>
 
-**Which file.** The recipe runs Lucebox's LuceQwen4-35B-Fast, a fine-tune of
-Qwen4 35B-A3B that thinks less before it answers. On four tool-calling tasks it
-solved 12 of 12, as Unsloth's UD-Q5_K_M of Qwen's own weights did, with 62% less
-thinking at effort `high`. Its UD-Q4_K_XL keeps 62% of the experts in VRAM
-instead of the UD-Q5_K_M's 57%, so prompts run 4-8% and answers 5% faster.
-Against Qwen's BF16 on our agent text its mean KL divergence is 0.050, the
-fine-tuning counted in; UD-Q5_K_M scores 0.041 and UD-Q4_K_M 0.044.
+**Which file.** The recipe runs UkisAI's Swift-Qwen4-35B-A3B, a fine-tune of
+Qwen4 35B-A3B that thinks about half as much and, in UkisAI's benchmarks,
+scores higher on agentic coding and coding. Its Q4_K_XL keeps 67% of the
+experts in VRAM and runs at the speed of Lucebox's fine-tune above. On four
+tool-calling tasks it solved 12 of 12. Against Qwen's BF16 on our agent text
+its mean KL divergence is 0.049, the fine-tuning counted in; Unsloth's
+UD-Q5_K_M of Qwen's own weights scores 0.041 and UD-Q4_K_M 0.044.
 [Details](docs/models/qwen4-35b-a3b.md#what-we-learned)
 
 Decode, 450-token answers at temperature 1, the best of nine answers each:
@@ -117,7 +119,7 @@ Cold prompts, from the recipe's speed table (no SSD cache):
 
 | | 3.8k | 15k | 93k |
 |---|---:|---:|---:|
-| prefill t/s, average over the prompt | 2,217 | 2,025 | 2,014 |
+| prefill t/s, average over the prompt | 2,554 | 2,257 | 2,155 |
 
 ## Quick start
 
@@ -126,7 +128,7 @@ RX 7900 XT and what we learned running it.
 
 | Model | Good for | Download | Context on 20 GB | Answers | |
 |---|---|---:|---:|---:|---|
-| **Qwen4 35B-A3B** (LuceQwen4-35B-Fast) Q4_K_XL | Agent work and long documents: Qwen's 35B MoE with vision and the fastest long prompts here, fine-tuned to think less; needs 32 GB of RAM | 36.2 GB | 128k | ~88 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
+| **Qwen4 35B-A3B** (Swift-Qwen4-35B-A3B) Q4_K_XL | Agent work and long documents: Qwen's 35B MoE with vision and the fastest long prompts here, fine-tuned to think less; needs 32 GB of RAM | 36.2 GB | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 40-65 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 | **Swift 1.5 27B** IQ4_XS | A dense 27B for agent work, with vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
