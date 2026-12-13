@@ -702,7 +702,7 @@ struct llama_expert_handoff::impl {
         }
 
         // [TAG_EH_SHARED] the layers cached whole in the compute buffers leave the groups the budget spreads over
-        plan_shared(host_bytes_total);
+        plan_shared(host_bytes_total, max_blob);
 
         // each GPU's budget: its free VRAM less the reserve, or its share of an explicit size (n_slots of the
         // largest expert, or bytes) by the experts of its layers
@@ -1750,7 +1750,7 @@ struct llama_expert_handoff::impl {
     // in their 60% most routed experts: a partial cache serves them worst), else the last layers; the first takes the
     // top of the region. They leave their groups, so the budget spreads over the other layers. The last one gets the
     // slots that fit if it does not fit whole (at least a quarter of its experts).
-    void plan_shared(size_t & host_bytes_total) {
+    void plan_shared(size_t & host_bytes_total, size_t max_blob) {
         if (params.shared.empty() || model.hparams.no_alloc) {
             return;
         }
@@ -1759,6 +1759,44 @@ struct llama_expert_handoff::impl {
         if (buffer_view == nullptr) {
             LLAMA_LOG_WARN("%s: the GPU backend cannot view a buffer: no layers in the compute buffers\n", __func__);
             return;
+        }
+        // only if the resident RAM copy can hold every expert the VRAM cache misses, these layers' too (prompts drop
+        // them, and the copy holds all their experts first): where RAM runs out first, their copies push the other
+        // layers' experts onto the mapped file (Flash-Next Q2_0 on 32 GB, 2026-12-14: 88-92% instead of 90-95% of the
+        // host's experts read from RAM, answers 6-11% slower). The VRAM budget as below, the RAM room as make_resident's.
+        if (params.resident_budget_gib != 0.0f) {
+#if defined(_WIN32)
+            SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1); // the load's file pages count as available
+#endif
+            uint64_t avail = 0;
+            if (eh_available_ram(avail)) {
+                const double gib = 1024.0*1024.0*1024.0;
+                const uint64_t keep = (uint64_t) (std::max(0.0f, params.ram_keep_gib)*gib) + ((uint64_t) 256 << 20);
+                uint64_t room = avail > keep ? avail - keep : 0;
+                if (params.resident_budget_gib > 0.0f) {
+                    room = std::min<uint64_t>(room, (uint64_t) (params.resident_budget_gib*gib));
+                }
+                const size_t reserve = (size_t) (params.vram_reserve_mib >= 0 ? params.vram_reserve_mib : 1024)*1024*1024;
+                size_t vram = 0;
+                if (params.n_slots >= 0 || params.budget_bytes > 0) {
+                    vram = params.n_slots >= 0 ? (size_t) params.n_slots*max_blob : params.budget_bytes;
+                } else {
+                    for (const device & d : devices) {
+                        if (d.host_bytes == 0) {
+                            continue;
+                        }
+                        size_t free = 0, total = 0;
+                        ggml_backend_dev_memory(d.dev, &free, &total);
+                        vram += free > reserve ? free - reserve : 0;
+                    }
+                }
+                const uint64_t miss = host_bytes_total > vram ? host_bytes_total - vram : 0;
+                if (miss > room) {
+                    LLAMA_LOG_WARN("%s: the RAM copy cannot hold every expert the VRAM cache misses (%.1f GiB, room for %.1f): "
+                        "no layers in the compute buffers\n", __func__, miss/gib, room/gib);
+                    return;
+                }
+            }
         }
         const int32_t n_nextn = (int32_t) model.hparams.n_layer_nextn;
         const int32_t il_last = n_nextn > 0 ? (int32_t) model.layers.size() - n_nextn : (int32_t) model.layers.size();
