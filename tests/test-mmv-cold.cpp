@@ -5,9 +5,10 @@
 // the copies cycle through at least 512 MB, so each read misses the cache as it does when a token walks 40 layers.
 //
 // Each product is followed by a SQR of its output, so that consecutive products cannot run as one grouped launch
-// ([TAG_Q8_GROUP]); a graph of the SQRs alone is timed too and subtracted. --group drops the separators.
+// ([TAG_Q8_GROUP]); a graph of the SQRs alone is timed too and subtracted. --group drops the separators. --glu makes
+// each node a gate and an up product of the case on the same activations and their SWIGLU (the fused FFN shape).
 //
-// usage: test-mmv-cold [-d ROCm0] [-r reps] [--mb 512] [--group] case...
+// usage: test-mmv-cold [-d ROCm0] [-r reps] [--mb 512] [--group] [--glu] case...
 //   case = type:K:N[:cols]                 MUL_MAT, weight [K, N], cols activation columns
 //        = type:K:N:cols:E:used[:b]        MUL_MAT_ID, weight [K, N, E], `used` experts per column; b = 1 broadcasts
 //                                          one activation row to every expert (gate/up), b = used gives each expert
@@ -81,6 +82,7 @@ int main(int argc, char ** argv) {
     int          reps     = 20;
     double       min_mb   = 512.0;
     bool         group    = false;
+    bool         glu      = false;
     bool         exact    = false; // --exact: the first product against a double-precision one of the dequantized weights
     std::vector<mmv_case> cases;
 
@@ -91,6 +93,8 @@ int main(int argc, char ** argv) {
             reps = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--group")) {
             group = true;
+        } else if (!strcmp(argv[i], "--glu")) {
+            glu = true;
         } else if (!strcmp(argv[i], "--exact")) {
             exact = true;
         } else if (!strcmp(argv[i], "--mb") && i + 1 < argc) {
@@ -149,14 +153,14 @@ int main(int argc, char ** argv) {
             }
             read_experts = (total_distinct + n_id_sets/2) / n_id_sets;
         }
-        const double mb_node = (double) row_bytes * c.N * read_experts / 1e6;
+        const double mb_node = (double) row_bytes * c.N * read_experts * (glu ? 2 : 1) / 1e6;
 
         // copies: at least 512 MB of weights in the cycle (a MUL_MAT_ID copy counts in full: its experts are random)
         const int64_t copies = std::max<int64_t>(2, (int64_t) std::ceil(min_mb * 1e6 / (double) w_bytes));
         const int64_t nodes  = std::max<int64_t>(copies, std::min<int64_t>(2048, copies * 8));
 
         ggml_init_params ip = {
-            /* .mem_size   = */ ggml_tensor_overhead() * (copies + 4*nodes + 96) + 2*ggml_graph_overhead_custom(2*nodes + 16, false),
+            /* .mem_size   = */ ggml_tensor_overhead() * (copies + 6*nodes + 96) + 2*ggml_graph_overhead_custom(4*nodes + 16, false),
             /* .mem_base   = */ nullptr,
             /* .no_alloc   = */ true,
         };
@@ -178,12 +182,15 @@ int main(int argc, char ** argv) {
                 tid.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.used, c.cols));
             }
         }
-        ggml_cgraph * gf  = ggml_new_graph_custom(ctx, 2*nodes + 16, false);
-        ggml_cgraph * gfs = ggml_new_graph_custom(ctx, 2*nodes + 16, false); // the separators alone
+        ggml_cgraph * gf  = ggml_new_graph_custom(ctx, 4*nodes + 16, false);
+        ggml_cgraph * gfs = ggml_new_graph_custom(ctx, 4*nodes + 16, false); // the separators alone
         ggml_tensor * sep_in = nullptr;
         ggml_tensor * out0   = nullptr;
         for (int64_t n = 0; n < nodes; ++n) {
-            ggml_tensor * out = is_id ? ggml_mul_mat_id(ctx, w[n % copies], x[n & 1], tid[n % n_id_sets]) : ggml_mul_mat(ctx, w[n % copies], x[n & 1]);
+            const auto prod = [&](ggml_tensor * wt) {
+                return is_id ? ggml_mul_mat_id(ctx, wt, x[n & 1], tid[n % n_id_sets]) : ggml_mul_mat(ctx, wt, x[n & 1]);
+            };
+            ggml_tensor * out = glu ? ggml_swiglu_split(ctx, prod(w[(2*n) % copies]), prod(w[(2*n + 1) % copies])) : prod(w[n % copies]);
             if (n == 0) {
                 out0 = out;
             }
@@ -244,7 +251,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
-        if (exact && !is_id) {
+        if (exact && !is_id && !glu) {
             // the error of the first product against the exact one of its quantized weights (double sums)
             std::vector<uint8_t> wq(ggml_nbytes(w[0]));
             ggml_backend_tensor_get(w[0], wq.data(), 0, wq.size());
