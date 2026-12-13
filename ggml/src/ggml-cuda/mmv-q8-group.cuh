@@ -9,13 +9,23 @@ static constexpr int GGML_CUDA_Q8_GROUP_MAX = 6; // products per grouped launch
 bool ggml_cuda_mul_mat_q8_f32_supported(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 void ggml_cuda_mul_mat_q8_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
+// [TAG_Q8_GLU] glu = SWIGLU(gate, up) of two products on the same activations, in one kernel
+bool ggml_cuda_mul_mat_q8_f32_glu_ok(int cc, const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu);
+void ggml_cuda_mul_mat_q8_f32_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu);
+
 // b can share a launch with a: both supported, weights of the same K, the same number of columns; same_src1: also the
 // same activations
 bool ggml_cuda_mul_mat_q8_f32_group_ok(int cc, const ggml_tensor * a, const ggml_tensor * b, bool same_src1);
 // dsts[0..n): MUL_MAT nodes that passed group_ok with dsts[0]
 void ggml_cuda_mul_mat_q8_f32_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n);
 
-// graph_optimize: moves the grouped products of each run next to its first one; returns the number of groups
+// [TAG_F32_PAIR] a and b (F32 weights of the same K, the same 1-2 F32 activation columns) in one launch
+bool ggml_cuda_f32_pair_ok(int cc, const ggml_tensor * a, const ggml_tensor * b);
+// graph_compute: nodes i and i + 1 as one launch if they pair; true if done
+bool ggml_cuda_try_f32_pair(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
+
+// graph_optimize: moves the grouped products of each run next to its first one (and the small F32 product of a pair
+// behind its big one); returns the number of groups
 int ggml_cuda_q8_group_reorder(int cc, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 // graph_compute: the products from node i on that run as one launch; returns the nodes to skip (0: none grouped)
 int ggml_cuda_try_q8_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);

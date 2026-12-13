@@ -3565,6 +3565,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = up->src[2];
 
+            // [TAG_Q8_GLU] Q8_0 gate and up on the F32 activations (RDNA3.0, 1-2 columns)
+            if (op == GGML_OP_MUL_MAT &&
+                    ggml_cuda_mul_mat_q8_f32_glu_ok(ggml_cuda_info().devices[cuda_ctx->device].cc, up, gate, glu)) {
+                ggml_cuda_mul_mat_q8_f32_glu(*cuda_ctx, up, gate, glu);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             if (op == GGML_OP_MUL_MAT_ID && ggml_cuda_mmb_supported_glu(gate->src[0], up->src[0], src1, ids, glu)) {
                 ggml_cuda_mul_mat_id_mmb_glu(*cuda_ctx, gate->src[0], up->src[0], src1, ids, glu);
                 fused_mul_mat_vec = true;
@@ -3920,6 +3929,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const int n_fused = ggml_cuda_try_q8_group(*cuda_ctx, cgraph, i);
         if (n_fused > 0) {
             return n_fused;
+        }
+        // [TAG_F32_PAIR] an F32 product and the small one graph_optimize put behind it (the router and the shared-expert gate)
+        if (ggml_cuda_try_f32_pair(*cuda_ctx, cgraph, i)) {
+            return 1;
         }
     }
 

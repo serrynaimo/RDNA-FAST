@@ -17,17 +17,17 @@
 
 #include <algorithm>
 
+// the sums of the NR rows that start at xr[0..NR) with the NT activation columns, over the warp: every lane holds them
+// in sum[r*NT + t]
 template <int NT, int NR, int NBYTES>
-static __device__ __forceinline__ void mmv_q8_f32_rows(const block_q8_0 * __restrict__ x, const float * __restrict__ y,
-        float * __restrict__ dst, const int nblocks, const int64_t stride_row, const int stride_y, const int stride_dst,
-        const int64_t row0) {
+static __device__ __forceinline__ void mmv_q8_f32_sums(const block_q8_0 * const (&xr)[NR], const float * __restrict__ y,
+        const int nblocks, const int stride_y, float (&sum)[NR*NT]) {
     constexpr int lanes_b = QK8_0/NBYTES;     // lanes per block
     constexpr int step    = WARP_SIZE/lanes_b; // blocks per step
 
     const int lane = threadIdx.x;
     const int q    = lane % lanes_b;
 
-    float sum[NR*NT];
 #pragma unroll
     for (int k = 0; k < NR*NT; ++k) {
         sum[k] = 0.0f;
@@ -49,7 +49,7 @@ static __device__ __forceinline__ void mmv_q8_f32_rows(const block_q8_0 * __rest
         }
 #pragma unroll
         for (int r = 0; r < NR; ++r) {
-            const block_q8_0 * blk = x + (row0 + r)*stride_row + b;
+            const block_q8_0 * blk = xr[r] + b;
             const float d = __half2float(blk->d);
             const uint16_t * w16 = (const uint16_t *) (blk->qs + q*NBYTES); // the quants start 2 bytes into the block
             int w[NBYTES/4];
@@ -70,12 +70,28 @@ static __device__ __forceinline__ void mmv_q8_f32_rows(const block_q8_0 * __rest
     }
 
 #pragma unroll
-    for (int r = 0; r < NR; ++r) {
+    for (int k = 0; k < NR*NT; ++k) {
+        sum[k] = warp_reduce_sum(sum[k]);
+    }
+}
+
+template <int NT, int NR, int NBYTES>
+static __device__ __forceinline__ void mmv_q8_f32_rows(const block_q8_0 * __restrict__ x, const float * __restrict__ y,
+        float * __restrict__ dst, const int nblocks, const int64_t stride_row, const int stride_y, const int stride_dst,
+        const int64_t row0) {
+    const block_q8_0 * xr[NR];
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const float v = warp_reduce_sum(sum[r*NT + t]);
-            if (lane == 0) {
-                dst[(int64_t) t*stride_dst + row0 + r] = v;
+    for (int r = 0; r < NR; ++r) {
+        xr[r] = x + (row0 + r)*stride_row;
+    }
+    float sum[NR*NT];
+    mmv_q8_f32_sums<NT, NR, NBYTES>(xr, y, nblocks, stride_y, sum);
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                dst[(int64_t) t*stride_dst + row0 + r] = sum[r*NT + t];
             }
         }
     }
@@ -86,6 +102,28 @@ static __global__ void mmv_q8_f32(const block_q8_0 * __restrict__ x, const float
         const int nblocks, const int64_t stride_row, const int stride_y, const int stride_dst) {
     const int64_t row0 = ((int64_t) blockIdx.x*blockDim.y + threadIdx.y)*NR;
     mmv_q8_f32_rows<NT, NR, NBYTES>(x, y, dst, nblocks, stride_row, stride_y, stride_dst, row0);
+}
+
+// [TAG_Q8_GLU] a gate and an up product on the same activations and their SWIGLU in one kernel: a warp's two rows are
+// the gate row and the up row of one output. For Qwen4's shared expert (2 x 2048 x 512) at one token MMVQ fused the
+// three nodes too, but on an 8-bit copy of the activations; at two columns (n-gram verify) it did not fuse them.
+// RX 7900 XT (2026-12-13, LuceQwen4-35B-Fast UD-Q4_K_XL): streaming from VRAM 5.36 -> 4.82 us at one column, 6.88 ->
+// 4.96 us at two; in the decode graph 8.3 -> 6.0 us per call (40 per token, op profile); KL divergence of the decode path
+// within noise (0.0502 / 0.0504, 4 chunks).
+template <int NT>
+static __global__ void mmv_q8_f32_glu(const block_q8_0 * __restrict__ xg, const block_q8_0 * __restrict__ xu,
+        const float * __restrict__ y, float * __restrict__ dst, const int nblocks, const int64_t stride_row,
+        const int stride_y, const int stride_dst) {
+    const int64_t row = (int64_t) blockIdx.x*blockDim.y + threadIdx.y;
+    const block_q8_0 * xr[2] = { xg + row*stride_row, xu + row*stride_row };
+    float sum[2*NT];
+    mmv_q8_f32_sums<NT, 2, 16>(xr, y, nblocks, stride_y, sum);
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            dst[(int64_t) t*stride_dst + row] = ggml_cuda_op_silu_single(sum[t])*sum[NT + t];
+        }
+    }
 }
 
 // the products of a group: those of product k are the blocks [blk_end[k - 1], blk_end[k]); picked with constant indices
@@ -466,6 +504,39 @@ void ggml_cuda_mul_mat_q8_f32(ggml_backend_cuda_context & ctx, const ggml_tensor
     CUDA_CHECK(cudaGetLastError());
 }
 
+// [TAG_Q8_GLU]
+bool ggml_cuda_mul_mat_q8_f32_glu_ok(const int cc, const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    return up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT && up->src[1] == gate->src[1] &&
+        ggml_cuda_mul_mat_q8_f32_supported(cc, up->src[0], up->src[1], up) &&
+        ggml_cuda_mul_mat_q8_f32_supported(cc, gate->src[0], gate->src[1], gate) &&
+        ggml_are_same_shape(up->src[0], gate->src[0]) && up->src[0]->nb[1] == gate->src[0]->nb[1] &&
+        up->src[0]->ne[1] % MMV_Q8_WPB == 0 &&
+        glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && glu->src[0] == gate && glu->src[1] == up &&
+        ggml_get_op_params_i32(glu, 1) == 0 && glu->type == GGML_TYPE_F32 && ggml_are_same_shape(glu, up) &&
+        glu->nb[0] == sizeof(float) && glu->nb[1] == up->nb[1];
+}
+
+void ggml_cuda_mul_mat_q8_f32_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * gate, ggml_tensor * glu) {
+    const ggml_tensor * src1       = up->src[1];
+    const int           nblocks    = (int) (up->src[0]->ne[0]/QK8_0);
+    const int64_t       stride_row = up->src[0]->nb[1]/sizeof(block_q8_0);
+    const int           stride_y   = (int) (src1->nb[1]/sizeof(float));
+    const int           stride_dst = (int) (glu->nb[1]/sizeof(float));
+    const dim3 grid((unsigned) (up->src[0]->ne[1]/MMV_Q8_WPB), 1, 1);
+    const dim3 block(WARP_SIZE, MMV_Q8_WPB, 1);
+    const block_q8_0 * xg = (const block_q8_0 *) gate->src[0]->data;
+    const block_q8_0 * xu = (const block_q8_0 *) up->src[0]->data;
+    const float      * y  = (const float *) src1->data;
+    float            * d  = (float *) glu->data;
+    cudaStream_t stream = ctx.stream();
+    switch (src1->ne[1]) {
+        case 1: mmv_q8_f32_glu<1><<<grid, block, 0, stream>>>(xg, xu, y, d, nblocks, stride_row, stride_y, stride_dst); break;
+        case 2: mmv_q8_f32_glu<2><<<grid, block, 0, stream>>>(xg, xu, y, d, nblocks, stride_row, stride_y, stride_dst); break;
+        default: GGML_ABORT("fatal error");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 bool ggml_cuda_mul_mat_q8_f32_group_ok(const int cc, const ggml_tensor * a, const ggml_tensor * b, const bool same_src1) {
     return a->op == GGML_OP_MUL_MAT && b->op == GGML_OP_MUL_MAT && (!same_src1 || a->src[1] == b->src[1]) &&
         ggml_cuda_mul_mat_q8_f32_supported(cc, a->src[0], a->src[1], a) &&
@@ -541,6 +612,122 @@ void ggml_cuda_mul_mat_q8_f32_group(ggml_backend_cuda_context & ctx, ggml_tensor
     CUDA_CHECK(cudaGetLastError());
 }
 
+// [TAG_F32_PAIR] two F32 products on the same activations in one launch, a block of L lanes per row: the rows of a, then
+// those of b. Qwen4's router (2048 x 256, F32) and its shared-expert gate (2048 x 1) read the same normed hidden state:
+// on MMVF the router took 256 threads per row on 8-byte loads and a block-wide sum (4.7 us, 449 GB/s streaming from
+// VRAM), the gate a launch of its own.
+template <int NT, int L>
+__launch_bounds__(L, 1)
+static __global__ void mmv_f32_pair(const float * __restrict__ xa, const float * __restrict__ xb, const float * __restrict__ y,
+        float * __restrict__ da, float * __restrict__ db, const int k4, const int64_t sra, const int64_t srb, const int na,
+        const int stride_y, const int sda, const int sdb) {
+    const int     blk  = blockIdx.x;
+    const bool    in_a = blk < na;
+    const int64_t row  = in_a ? blk : blk - na;
+    const float4 * x4  = (const float4 *) (in_a ? xa + row*sra : xb + row*srb);
+
+    float sum[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        sum[t] = 0.0f;
+    }
+#pragma unroll 4
+    for (int i = threadIdx.x; i < k4; i += L) {
+        const float4 w = x4[i];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4 v = ((const float4 *) (y + (int64_t) t*stride_y))[i];
+            sum[t] += w.x*v.x + w.y*v.y + w.z*v.z + w.w*v.w;
+        }
+    }
+    constexpr int NW = L/WARP_SIZE;
+    __shared__ float part[NT][NW];
+    const int warp = threadIdx.x / WARP_SIZE;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        sum[t] = warp_reduce_sum(sum[t]);
+        if (threadIdx.x % WARP_SIZE == 0) {
+            part[t][warp] = sum[t];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float *   d  = in_a ? da : db;
+        const int sd = in_a ? sda : sdb;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float v = part[t][0];
+#pragma unroll
+            for (int k = 1; k < NW; ++k) {
+                v += part[t][k];
+            }
+            d[(int64_t) t*sd + row] = v;
+        }
+    }
+}
+
+static constexpr int F32_PAIR_LANES = 64;
+
+static bool f32_pair_operand_ok(const ggml_tensor * mm) {
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * y = mm->src[1];
+    return mm->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_F32 && y->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(w) && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] % 4 == 0 && w->nb[1] % 16 == 0 &&
+        ((uintptr_t) w->data) % 16 == 0 &&
+        y->ne[0] == w->ne[0] && y->ne[1] >= 1 && y->ne[1] <= 2 && y->ne[2] == 1 && y->ne[3] == 1 && y->nb[0] == sizeof(float) &&
+        y->nb[1] % 16 == 0 && ((uintptr_t) y->data) % 16 == 0 &&
+        mm->nb[0] == sizeof(float) && mm->nb[1] % sizeof(float) == 0 && mm->ne[2] == 1 && mm->ne[3] == 1;
+}
+
+bool ggml_cuda_f32_pair_ok(const int cc, const ggml_tensor * a, const ggml_tensor * b) {
+    return GGML_CUDA_CC_IS_RDNA3_0(cc) && f32_pair_operand_ok(a) && f32_pair_operand_ok(b) && a->src[1] == b->src[1] &&
+        a->src[0]->ne[0] == b->src[0]->ne[0] && a->src[0]->ne[1] + b->src[0]->ne[1] < ((int64_t) 1 << 30);
+}
+
+bool ggml_cuda_try_f32_pair(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_tensor * a = cgraph->nodes[i];
+    const ggml_tensor * b = cgraph->nodes[i + 1];
+    if (!ggml_cuda_f32_pair_ok(cc, a, b)) {
+        return false;
+    }
+    // no output may overlap the input or the other output (graph_optimize's alloc deps keep them apart)
+    const auto overlap = [](const ggml_tensor * x, const ggml_tensor * z) {
+        const char * x0 = (const char *) x->data;
+        const char * z0 = (const char *) z->data;
+        return x0 < z0 + ggml_nbytes(z) && z0 < x0 + ggml_nbytes(x);
+    };
+    if (overlap(a, a->src[1]) || overlap(b, a->src[1]) || overlap(a, b)) {
+        return false;
+    }
+    const ggml_tensor * y = a->src[1];
+    const int     k4  = (int) (a->src[0]->ne[0]/4);
+    const int     na  = (int) a->src[0]->ne[1];
+    const int     nb  = (int) b->src[0]->ne[1];
+    const float * xa  = (const float *) a->src[0]->data;
+    const float * xb  = (const float *) b->src[0]->data;
+    const float * yv  = (const float *) y->data;
+    float *       da  = (float *) a->data;
+    float *       db  = (float *) b->data;
+    const int64_t sra = a->src[0]->nb[1]/sizeof(float);
+    const int64_t srb = b->src[0]->nb[1]/sizeof(float);
+    const int     sy  = (int) (y->nb[1]/sizeof(float));
+    const int     sda = (int) (a->nb[1]/sizeof(float));
+    const int     sdb = (int) (b->nb[1]/sizeof(float));
+    cudaStream_t  stream = ctx.stream();
+    constexpr int L = F32_PAIR_LANES;
+    if (y->ne[1] == 1) {
+        mmv_f32_pair<1, L><<<na + nb, L, 0, stream>>>(xa, xb, yv, da, db, k4, sra, srb, na, sy, sda, sdb);
+    } else {
+        mmv_f32_pair<2, L><<<na + nb, L, 0, stream>>>(xa, xb, yv, da, db, k4, sra, srb, na, sy, sda, sdb);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static bool q8_group_is_weight(const ggml_tensor * t) {
     return t->buffer != nullptr && t->view_src == nullptr &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
@@ -585,7 +772,43 @@ int ggml_cuda_q8_group_reorder(const int cc, ggml_cgraph * cgraph, ggml_backend_
             params->add_alloc_dep(params->user_data, cgraph->nodes[j]->src[0], cgraph->nodes[j]);
         }
     }
+    // [TAG_Q8_GLU] the fused gate/up reads the activations while it writes the GLU: keep them alive until the GLU is
+    // allocated. Once the pair below moved the shared-expert gate up to the router, the shared expert's products were the
+    // last readers of its input, and in one of Qwen4's 40 layers the allocator gave that memory to the GLU (the fusion then
+    // refused the overlap)
+    for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
+        ggml_tensor * glu = cgraph->nodes[i + 2];
+        if (glu->op == GGML_OP_GLU && glu->src[0] != nullptr && glu->src[1] != nullptr &&
+                ((glu->src[0] == cgraph->nodes[i] && glu->src[1] == cgraph->nodes[i + 1]) ||
+                 (glu->src[0] == cgraph->nodes[i + 1] && glu->src[1] == cgraph->nodes[i])) &&
+                ggml_cuda_mul_mat_q8_f32_glu_ok(cc, glu->src[1], glu->src[0], glu)) {
+            params->add_alloc_dep(params->user_data, glu->src[1]->src[1], glu);
+        }
+    }
     int n_groups = 0;
+    // [TAG_F32_PAIR] a small F32 product (at most 8 rows) on the activations of a bigger one (at least 32 rows) moves
+    // behind it; it needs nothing else, so the order stays valid
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * a = cgraph->nodes[i];
+        if (a->op != GGML_OP_MUL_MAT || a->src[0]->type != GGML_TYPE_F32 || a->src[0]->ne[1] < 32 || !q8_group_is_weight(a->src[0]) ||
+                fused_with_next(i)) {
+            continue;
+        }
+        for (int j = i + 1; j < cgraph->n_nodes && j < i + 256; ++j) {
+            ggml_tensor * b = cgraph->nodes[j];
+            if (b->op != GGML_OP_MUL_MAT || b->src[1] != a->src[1] || b->src[0]->ne[1] > 8 || !q8_group_is_weight(b->src[0]) ||
+                    !ggml_cuda_f32_pair_ok(cc, a, b)) {
+                continue;
+            }
+            std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
+            // the launch reads the activations while it writes both outputs
+            params->add_alloc_dep(params->user_data, a->src[1], b);
+            params->add_alloc_dep(params->user_data, a, b);
+            n_groups++;
+            i++;
+            break;
+        }
+    }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * a = cgraph->nodes[i];
         if (a->op != GGML_OP_MUL_MAT || !ggml_cuda_mul_mat_q8_f32_supported(cc, a->src[0], a->src[1], a) || !q8_group_is_weight(a->src[0]) ||

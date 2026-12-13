@@ -1759,6 +1759,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
         bool       use    = nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
+        // [TAG_MMVQ_RDNA3_0_Q6K_IDS_SHORT] Q6_K expert products at one token whose rows are a single pass of their two
+        // warps (Qwen4's down projections, K 512 = 2 blocks: one block per warp and a shared-memory sum per row) take the
+        // one-warp x 4-rows shape below too. RX 7900 XT (2026-12-13, LuceQwen4-35B-Fast UD-Q4_K_XL): 512 x 2048 x 8 of
+        // 256 experts streaming from VRAM 18.2 -> 14.1 us (378 -> 488 GB/s), in the decode graph 15.9 -> 13.8 us per
+        // call (24 per token). The other K-quants run one warp per row and lost in the graph with it (gate/up K 2048:
+        // Q4_K 18.8 -> 21.7, Q5_K 21.0 -> 24.4 us; Q5_K down 12.3 -> 13.0), so they keep their shape.
+        if (GGML_CUDA_CC_IS_RDNA3_0(cc) && has_ids && type == GGML_TYPE_Q6_K && c_ncols_dst == 1 &&
+                blocks_per_row_x <= nwarps * blocks_per_iter_1warp) {
+            use = true;
+        }
 
         constexpr std::array<ggml_type, 2> iq_slow_turing = {
             GGML_TYPE_IQ3_XXS,
