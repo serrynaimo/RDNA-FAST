@@ -1,6 +1,8 @@
 import pytest
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.jina_reranker_tiny()
 
 

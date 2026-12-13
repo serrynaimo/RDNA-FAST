@@ -2,6 +2,8 @@ import pytest
 from utils import *
 from test_vision_api import get_img_url
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.tinylaya()
 
 
@@ -135,6 +137,7 @@ def test_systemone_invalid_request(data: dict):
     assert "error" in res.body
 
 
+@pytest.mark.fresh_server
 def test_systemone_shared_prompt():
     global server
     server = ServerPreset.tinyopenjev()
