@@ -352,6 +352,7 @@ endif()
 
 # TODO: make this test (and others) not link `libllama` as it is not needed [TAG_TESTS_LLAMA_LINK]
 llama_build(test-backend-ops.cpp)
+llama_build(test-mmv-cold.cpp) # [TAG_MMV_COLD]
 target_link_libraries(test-backend-ops PRIVATE Threads::Threads)
 
 # ROCmFPX [TAG_EXPERT_HANDOFF] the expert handoff protocol against a plain MoE layer (CPU backend, plus the GPU with --gpu)
