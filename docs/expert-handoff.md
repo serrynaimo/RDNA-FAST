@@ -99,10 +99,12 @@ VRAM, Gemma 4 with half its experts on the CPU has a KL divergence of about 0.08
   up to 14% faster. It takes VRAM that the expert cache then lacks, so long prompts are about 5% slower (see Results);
   on a card with VRAM to spare that cost goes away. N-gram drafting (`--spec-type ngram-*`) halved the speed of copied
   text: every draft it checks costs the CPU more than it saves.
-- **Prompts in batches of 2048 tokens.** Every prompt batch uploads the experts the VRAM cache misses, so bigger
-  batches need fewer uploads: Qwen4 35B-A3B read prompts 42-47% faster at `-ub 2048` than at 1024, with answers
-  within 4%. `-ub 4096` makes the compute buffers larger, which leaves fewer experts in VRAM: on the 20 GB card,
-  answers got slower with both Qwen4 and Flash-Next, and so did Flash-Next's prompts.
+- **Prompt batches of 4096 tokens for Qwen4, 2048 for Flash-Next.** Every prompt batch uploads the experts the VRAM
+  cache misses, so bigger batches need fewer uploads: Qwen4 35B-A3B read prompts 42-47% faster at `-ub 2048` than at
+  1024, with answers within 4%. A bigger batch also makes the compute buffer bigger, but the experts of whole layers
+  live in the part of it that only prompts use (see [How it works](#how-it-works)): LuceQwen4 at `-ub 4096` reads
+  prompts 8-16% faster than at 2048 and answers 4% faster. Flash-Next's answers and prompts got slower at 4096 on
+  v1.2.5; keep it at 2048.
 - **Workers.** Lower `--pool-workers` only if other CPU-heavy programs share the machine.
 - **If you choose the quant:** experts in Q2_0, Q4_0, Q8_0, IQ4_NL, MXFP4, IQ4_XS, Q4_K, Q5_K or Q6_K make prompts
   faster than IQ2, IQ3, Q2_K or Q3_K ones: the CPU computes them up to twice as fast when several tokens share an
@@ -194,6 +196,10 @@ Scale a file first if its share of the mix should be smaller than its raw counts
   misses to the GPU while earlier layers compute, from the RAM copy where it holds them.
 - **Models that fit.** When the VRAM cache holds every expert, the layers read it in place like ordinary weights: no
   CPU steps, no uploads for prompts. `--expert-cache auto` is then as fast as loading the model onto the card.
+- **The compute buffer's idle part.** The compute buffer is sized for a full prompt batch at full depth, but answers
+  use a few MiB of it. Whole layers of experts live in the rest; a prompt batch that needs the space uploads those
+  layers from the RAM copy, which holds all their experts, and a thread copies them back once it has run (1 GB in
+  0.1 s). With LuceQwen4 at `-ub 4096`, four layers live there and 67% of the experts stay in VRAM instead of 62%.
 
 ## Streaming from the SSD
 
