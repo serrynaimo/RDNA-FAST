@@ -686,15 +686,7 @@ llama_context::llama_context(
 
         sched_reserve();
 
-        // [TAG_EH_SHARED] the shared banks a graph of up to 32 tokens reaches leave the cache
-        if (expert_handoff && !model.hparams.no_alloc && memory) {
-            const uint32_t n_seqs = cparams.n_seq_max;
-            const uint32_t n_tok  = std::max<uint32_t>(n_seqs, 32/n_seqs*n_seqs);
-            llama_memory_context_ptr mctx = memory->init_full();
-            if (mctx && graph_reserve(n_tok, n_seqs, std::min<uint32_t>(n_tok, std::max<uint32_t>(1, cparams.n_outputs_max)), mctx.get())) {
-                expert_handoff->shared_verify(sched.get(), true);
-            }
-        }
+        eh_shared_verify_small();
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -914,6 +906,18 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+void llama_context::eh_shared_verify_small() {
+    if (!expert_handoff || model.hparams.no_alloc || !memory) {
+        return;
+    }
+    const uint32_t n_seqs = cparams.n_seq_max;
+    const uint32_t n_tok  = std::max<uint32_t>(n_seqs, 32/n_seqs*n_seqs);
+    llama_memory_context_ptr mctx = memory->init_full();
+    if (mctx && graph_reserve(n_tok, n_seqs, std::min<uint32_t>(n_tok, std::max<uint32_t>(1, cparams.n_outputs_max)), mctx.get())) {
+        expert_handoff->shared_verify(sched.get(), true);
+    }
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -924,6 +928,10 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+
+    if (expert_handoff) {
+        expert_handoff->before_reserve();
+    }
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1077,9 +1085,10 @@ void llama_context::sched_reserve() {
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
     }
 
-    // [TAG_EH_SHARED] a new compute buffer: the shared banks were in the old one
-    if (expert_handoff) {
-        expert_handoff->shared_verify(sched.get(), false);
+    // [TAG_EH_SHARED] a new compute buffer (e.g. a draft model's MTP rows grow the graph): the shared banks move to it
+    // and refill, and the ones a graph of up to 32 tokens reaches there leave the cache
+    if (expert_handoff && expert_handoff->shared_verify(sched.get(), false)) {
+        eh_shared_verify_small();
     }
 
     const int64_t t_end_us = ggml_time_us();

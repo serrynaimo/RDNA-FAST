@@ -553,12 +553,12 @@ struct llama_expert_handoff::impl {
     // [TAG_EH_SHARED] per GPU: its compute buffer, the region [lo, size) of it the shared layers' banks fill from the
     // top, and a view of that region (a buffer of the GPU's type marked as weights, freeing nothing) holding them
     struct shared_dev {
-        ggml_backend_buffer_t   parent = nullptr;
-        void *                  base   = nullptr; // the compute buffer's base when the banks were placed
-        size_t                  lo     = 0;
-        size_t                  size   = 0;
-        ggml_backend_buffer_ptr view;
-        mutable bool            lost   = false;   // the compute buffer moved: its shared layers stay dropped
+        mutable ggml_backend_buffer_t   parent = nullptr;
+        mutable void *                  base   = nullptr; // the compute buffer's base when the banks were placed
+        size_t                          lo     = 0;
+        mutable size_t                  size   = 0;
+        mutable ggml_backend_buffer_ptr view;
+        mutable bool                    lost   = false;   // the compute buffer moved and was too small: its shared layers stay dropped
     };
     std::vector<shared_dev> sdevs;                // [device], empty without shared layers
     ggml_context_ptr        sctx;                 // the shared layers' banks and views
@@ -1991,14 +1991,82 @@ struct llama_expert_handoff::impl {
             ggml_backend_dev_name(devices[id].dev), igs.size(), why);
     }
 
-    void shared_verify(ggml_backend_sched_t sched, bool small) const {
+    // [TAG_EH_SHARED] a reserve reallocated the device's compute buffer (a new graph shape, e.g. the MTP rows of a draft
+    // model): if the new one reaches the banks' top, they move to the same offsets of it, dropped (the memory there is
+    // new: the next graph zeros their miss slots and the refill thread copies their experts back from the resident copy)
+    bool shared_rebind(size_t id, ggml_backend_sched_t sched) const {
+        const shared_dev & s = sdevs[id];
+        ggml_backend_buffer_t cur = ggml_backend_sched_get_compute_buffer(sched, devices[id].backend);
+        size_t top = 0;
+        for (const group & g : groups) {
+            if (g.shared && g.id == (int32_t) id) {
+                top = std::max(top, g.end);
+            }
+        }
+        if (cur == nullptr || ggml_backend_buffer_is_host(cur) || top == 0 || ggml_backend_buffer_get_size(cur) < top) {
+            return false;
+        }
+        refill_join(true);
+        ggml_backend_buffer_ptr view(buffer_view(cur, s.lo, ggml_backend_buffer_get_size(cur) - s.lo));
+        if (!view) {
+            return false;
+        }
+        ggml_backend_buffer_set_usage(view.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        uint8_t * vbase = (uint8_t *) ggml_backend_buffer_get_base(view.get());
+        const size_t align = std::max<size_t>(ggml_backend_buffer_get_alignment(cur), 256);
+        std::vector<int32_t> igs;
+        std::vector<const ggml_tensor *> moved;
+        size_t n_layers = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (!g.shared || g.id != (int32_t) id) {
+                continue;
+            }
+            size_t at = g.off - s.lo;
+            for (ggml_tensor * bank : g.banks) {
+                bank->buffer = nullptr;
+                bank->data   = nullptr;
+                GGML_ASSERT(ggml_backend_tensor_alloc(view.get(), bank, vbase + at) == GGML_STATUS_SUCCESS);
+                at += (ggml_backend_buft_get_alloc_size(devices[id].buft, bank) + align - 1)/align*align;
+                moved.push_back(bank);
+            }
+            if (g.state.load() != 4) {
+                g.state.store(1);
+                igs.push_back((int32_t) ig);
+                n_layers += g.layers.size();
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(sctx.get()); t != nullptr; t = ggml_get_next_tensor(sctx.get(), t)) {
+            if (t->view_src != nullptr && std::find(moved.begin(), moved.end(), t->view_src) != moved.end()) {
+                t->buffer = nullptr;
+                ggml_backend_view_init(t);
+            }
+        }
+        s.view   = std::move(view);
+        s.parent = cur;
+        s.base   = ggml_backend_buffer_get_base(cur);
+        s.size   = ggml_backend_buffer_get_size(cur);
+        shared_set_slots(igs, false);
+        shared_zero_pending.store(true);
+        n_shared_drops += igs.size();
+        LLAMA_LOG_WARN("%s: %s: the compute buffer was reallocated (%.0f MiB): the %zu layers cached in it move with it and "
+            "refill\n", __func__, ggml_backend_dev_name(devices[id].dev), s.size/1048576.0, n_layers);
+        return true;
+    }
+
+    bool shared_verify(ggml_backend_sched_t sched, bool small) const {
+        bool rebound = false;
         for (size_t id = 0; id < sdevs.size(); ++id) {
             const shared_dev & s = sdevs[id];
             if (!s.view || s.lost) {
                 continue;
             }
             if (shared_moved(id, sched)) {
-                shared_lose(id, "the compute buffer was reallocated");
+                if (shared_rebind(id, sched)) {
+                    rebound = true;
+                } else {
+                    shared_lose(id, "the compute buffer was reallocated and does not reach them");
+                }
                 continue;
             }
             if (!small) {
@@ -2008,7 +2076,7 @@ struct llama_expert_handoff::impl {
             std::vector<int32_t> igs;
             for (size_t ig = 0; ig < groups.size(); ++ig) {
                 const group & g = groups[ig];
-                if (g.shared && g.id == (int32_t) id && g.off < used) {
+                if (g.shared && g.id == (int32_t) id && g.off < used && g.state.load() != 4) {
                     g.state.store(4);
                     igs.push_back((int32_t) ig);
                 }
@@ -2019,6 +2087,7 @@ struct llama_expert_handoff::impl {
                     "leave the cache\n", __func__, ggml_backend_dev_name(devices[id].dev), (int) n_small, used/1048576.0, igs.size());
             }
         }
+        return rebound;
     }
 
     void before_graph(ggml_backend_sched_t sched) const {
@@ -2595,8 +2664,12 @@ void llama_expert_handoff::idle() const {
     pimpl->shared_zero(); // [TAG_EH_SHARED] the graphs are done: an MTP draft context may read the miss slots next
 }
 
-void llama_expert_handoff::shared_verify(ggml_backend_sched_t sched, bool small) const {
-    pimpl->shared_verify(sched, small);
+bool llama_expert_handoff::shared_verify(ggml_backend_sched_t sched, bool small) const {
+    return pimpl->shared_verify(sched, small);
+}
+
+void llama_expert_handoff::before_reserve() const {
+    pimpl->refill_join(true);
 }
 
 void llama_expert_handoff::before_graph(ggml_backend_sched_t sched) const {

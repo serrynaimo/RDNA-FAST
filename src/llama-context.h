@@ -311,6 +311,9 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    // [TAG_EH_SHARED] reserve a graph of up to 32 tokens: the expert handoff's shared banks its plan reaches leave the cache
+    void eh_shared_verify_small();
+
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 

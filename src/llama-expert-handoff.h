@@ -106,9 +106,12 @@ public:
     // the least routed ones it holds; their copies run on a helper thread, and they serve once they have landed
     void adapt(int64_t n_tokens) const;
 
-    // [TAG_EH_SHARED] after a reserve in sched: if the compute buffer moved, the shared banks leave the cache for good;
-    // small: the reserve was of a graph of up to 32 tokens, and the banks its plan reaches leave it too
-    void shared_verify(ggml_backend_sched_t sched, bool small) const;
+    // [TAG_EH_SHARED] after a reserve in sched: if the compute buffer moved, the shared banks move to the same offsets of
+    // the new one and refill (true: reserve a graph of up to 32 tokens and verify again), or leave the cache for good if
+    // it is too small; small: the reserve was of a graph of up to 32 tokens, and the banks its plan reaches leave it too
+    bool shared_verify(ggml_backend_sched_t sched, bool small) const;
+    // [TAG_EH_SHARED] before a reserve in sched (it may free the compute buffer): the refill copies into it stop
+    void before_reserve() const;
     // [TAG_EH_SHARED] after a graph is allocated in sched, before it runs: the shared banks it reaches leave the cache
     // (their experts go to the host or the uploads), the others that were overwritten before are zeroed and refilled
     // on a thread, and serve again from the first graph after the refill
