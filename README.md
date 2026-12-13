@@ -5,7 +5,8 @@
 **Local agents on AMD consumer GPUs, RDNA3 and newer.** A light-speed
 `llama-server` runtime optimized for **agentic work**: long tool-calling
 sessions, several agents sharing one GPU, ideal for Hermes. It works incredibly
-well with **Qwen4-35B-A3B**, with 128k tokens of context on a 20 GB RX 7900 XT.
+well with UkisAI's **Swift Qwen4-35B-A3B**, with 128k tokens of context on a
+20 GB RX 7900 XT.
 Built on [ROCmFPX](https://github.com/ROCmFPX/ROCmFPX) (its FP4/FP6 weight
 formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 [Other cards](#other-cards)
@@ -28,8 +29,9 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
   Johar, for the stock 4-bit quants as well as the ROCmFPX formats.
   [More](#prompts-through-a-wmma-gemm)
 
-- **A choice of models, each with a tested recipe.** Qwen4 35B-A3B for agents
-  and long documents, with vision and 128k tokens of context on a 20 GB card;
+- **A choice of models, each with a tested recipe.** Swift Qwen4 35B-A3B,
+  UkisAI's fine-tune of Qwen4, for agents and long documents, with vision and
+  128k tokens of context on a 20 GB card;
   Swift 1.5 Flash-Next, a 125B MoE, for the most knowledge; Inkling 2 Mini and
   Swift 1.5 27B too. [Models](#quick-start)
 
@@ -87,7 +89,7 @@ value; this runtime on Lucebox's LuceQwen4-35B-Fast UD-Q4_K_XL (36.2 GB, a
 fine-tune of Qwen4 35B-A3B in the tensor types of Unsloth's UD-Q4_K_XL), LM
 Studio on Unsloth's UD-Q4_K_M (35.2 GB). Every request of the session writes
 its full token count, so the fine-tune's shorter thinking does not shorten it.
-The recipe now runs UkisAI's Swift-Qwen4-35B-A3B in the same tensor types, at
+Our pick, UkisAI's Swift Qwen4 35B-A3B, has the same tensor types and runs at
 the same speed.
 LM Studio is its ROCm llama.cpp runtime 2.86.0 with batch 2048 / 1024 and
 30% of the expert layers on the CPU, its fastest setting on this machine: with
@@ -99,7 +101,7 @@ status page's **Run bench**. The edit row is the text copy boost, n-gram
 drafting, the best of three edits; LM Studio's settings offer no n-gram
 drafting.</sub>
 
-**Which file.** The recipe runs UkisAI's Swift-Qwen4-35B-A3B, a fine-tune of
+**Which file.** We recommend UkisAI's Swift Qwen4 35B-A3B, a fine-tune of
 Qwen4 35B-A3B that thinks about half as much and, in UkisAI's benchmarks,
 scores higher on agentic coding and coding. Its Q4_K_XL keeps 67% of the
 experts in VRAM and runs at the speed of Lucebox's fine-tune above. On four
@@ -128,13 +130,13 @@ RX 7900 XT and what we learned running it.
 
 | Model | Good for | Download | Context on 20 GB | Answers | |
 |---|---|---:|---:|---:|---|
-| **Qwen4 35B-A3B** (Swift-Qwen4-35B-A3B) Q4_K_XL | Agent work and long documents: Qwen's 35B MoE with vision and the fastest long prompts here, fine-tuned to think less; needs 32 GB of RAM | 36.2 GB | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
+| **Swift Qwen4 35B-A3B** Q4_K_XL | Agent work and long documents: UkisAI's fine-tune of Qwen's 35B MoE, with vision and the fastest long prompts here; thinks about half as much; needs 32 GB of RAM | 36.2 GB | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 40-65 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 | **Swift 1.5 27B** IQ4_XS | A dense 27B for agent work, with vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
 
-Not sure? Start with Qwen4 35B-A3B, the model of the LM Studio comparison
-under [Speed](#speed).
+Not sure? Start with Swift Qwen4 35B-A3B, our pick for agent work, at the speed
+of the LM Studio comparison under [Speed](#speed).
 
 **2. Build** with ROCm 10.2 (Ninja; about 6 minutes). AMD ships ROCm 10 for
 Windows as a tarball, without an installer:
