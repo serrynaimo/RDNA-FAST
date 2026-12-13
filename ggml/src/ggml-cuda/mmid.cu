@@ -287,6 +287,11 @@ void ggml_cuda_launch_mm_ids_helper(
     }
 #endif // defined(GGML_USE_HIP)
     switch (n_expert_used) {
+        case  1:
+            launch_mm_ids_helper< 1>(ids, ids_src1, ids_dst, tile_spec,
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
+                dst, nrows, stride_channel_dst, stride_col_dst, stream);
+            break;
         case  2:
             launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, expert_bounds, n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream);
             break;
