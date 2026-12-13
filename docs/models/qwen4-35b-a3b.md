@@ -50,7 +50,8 @@ the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 ## Speed
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, build 13933, 6 December 2026: the command above without
-`--cache-disk`, greedy answers; the code-edit row is the README's bench at temperature 1, with the SSD cache.
+`--cache-disk`, greedy answers; the code-edit row is the README's bench (v1.2.4, 13 December) at temperature 1,
+with the SSD cache.
 
 | | |
 | --- | ---: |
@@ -59,12 +60,12 @@ RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, build 13933, 6 December 2
 | 93k-token prompt | 1,972 t/s |
 | Answers | 75.1 t/s |
 | Answers after a 15k-token prompt, the other slot holding a conversation | 70.0 t/s |
-| Code edits that copy the prompt, with n-gram drafting | 264 t/s |
+| Code edits that copy the prompt, with n-gram drafting | 279 t/s |
 | Two requests at once | 128 t/s together |
 | VRAM | 18.5 GB, plus 1.1 GB of pinned buffers in shared memory; nothing spilled |
 
 With the SSD cache on, as in the command, the two-agent session of the README's [Speed](../../README.md#speed)
-section takes 59 s, with prompts at 1,828-1,867 t/s and answers at 77-80 t/s; LM Studio takes 114 s with the
+section takes 58 s, with prompts at 1,787-1,852 t/s and answers at 76-82 t/s; LM Studio takes 114 s with the
 smaller UD-Q4_K_M.
 
 ## What we learned

@@ -72,16 +72,16 @@ identical prompts (14 requests; an orchestrator grows from 4k to 41k tokens, a
 
 | | LM Studio | this runtime |
 |---|---:|---:|
-| **the session, wall-clock** | **114 s** | **59 s** |
-| prefill t/s, cold 4k prompt | 924 | 1,867 |
-| prefill t/s, 4.3k new tokens at 17k depth | 902 | 1,828 |
-| prefill t/s, 4.0k new tokens at 41k depth | 768 | 1,831 |
-| decode t/s at 4k depth | 43.5 | 77.5 |
-| decode t/s at 17k depth | 42.5 | 79.4 |
-| decode t/s at 41k depth | 40.7 | 79.9 |
-| decode t/s, text copy boost: code edit that copies the prompt | no option | 264 |
+| **the session, wall-clock** | **114 s** | **58 s** |
+| prefill t/s, cold 4k prompt | 924 | 1,787 |
+| prefill t/s, 4.3k new tokens at 17k depth | 902 | 1,852 |
+| prefill t/s, 4.0k new tokens at 41k depth | 768 | 1,805 |
+| decode t/s at 4k depth | 43.5 | 76.2 |
+| decode t/s at 17k depth | 42.5 | 78.2 |
+| decode t/s at 41k depth | 40.7 | 82.1 |
+| decode t/s, text copy boost: code edit that copies the prompt | no option | 279 |
 
-<sub>5 and 6 December 2026. Both run Qwen4 35B-A3B at `-c 131072` with flash
+<sub>5 and 13 December 2026. Both run Qwen4 35B-A3B at `-c 131072` with flash
 attention, a q4_0 KV cache and two sessions, the best of two runs for each
 value; this runtime on UD-Q5_K_M (42.4 GB), LM Studio on UD-Q4_K_M (35.2 GB).
 LM Studio is its ROCm llama.cpp runtime 2.86.0 with batch 2048 / 1024 and
@@ -104,8 +104,8 @@ Decode, 450-token answers at temperature 1, the best of nine answers each:
 
 | decode t/s | peak |
 |---|---:|
-| prose | 84.2 |
-| code | 81.8 |
+| prose | 87.0 |
+| code | 83.8 |
 
 Cold prompts, from the recipe's speed table (no SSD cache):
 
