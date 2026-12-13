@@ -354,6 +354,7 @@ endif()
 llama_build(test-backend-ops.cpp)
 llama_build(test-mmv-cold.cpp) # [TAG_MMV_COLD]
 target_link_libraries(test-backend-ops PRIVATE Threads::Threads)
+llama_build(test-backend-allreduce.cpp)
 
 # ROCmFPX [TAG_EXPERT_HANDOFF] the expert handoff protocol against a plain MoE layer (CPU backend, plus the GPU with --gpu)
 llama_build(test-expert-handoff.cpp)
