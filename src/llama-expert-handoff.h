@@ -37,6 +37,15 @@ struct llama_expert_handoff_params {
     // into locked host memory (the host pool and the prompt uploads read them there, not from the mapped file)
     float       resident_budget_gib = -1.0f; // GiB, < 0 = what fits in the available RAM less ram_keep_gib, 0 = no copy
     float       ram_keep_gib        = 4.0f; // RAM left available
+    // [TAG_EH_SHARED] a GPU's compute buffer above the bytes graphs of up to 32 tokens need (decode, drafts) holds the
+    // banks of whole layers, cached there in full; a larger graph that reaches them overwrites them, and they serve
+    // again once refilled from the resident copy
+    struct shared_region {
+        ggml_backend_t        backend = nullptr; // the context's backend of that GPU
+        ggml_backend_buffer_t buf     = nullptr; // its compute buffer (the context's scheduler owns it)
+        size_t                lo      = 0;       // the bytes below the banks
+    };
+    std::vector<shared_region> shared;
 };
 
 // how a layer's routed experts are computed, as build_moe_ffn does it (the host pool repeats it)
@@ -96,6 +105,14 @@ public:
     // before a graph of n_tokens: every adapt_every decode graphs, the most routed experts the cache misses replace
     // the least routed ones it holds; their copies run on a helper thread, and they serve once they have landed
     void adapt(int64_t n_tokens) const;
+
+    // [TAG_EH_SHARED] after a reserve in sched: if the compute buffer moved, the shared banks leave the cache for good;
+    // small: the reserve was of a graph of up to 32 tokens, and the banks its plan reaches leave it too
+    void shared_verify(ggml_backend_sched_t sched, bool small) const;
+    // [TAG_EH_SHARED] after a graph is allocated in sched, before it runs: the shared banks it reaches leave the cache
+    // (their experts go to the host or the uploads), the others that were overwritten before are zeroed and refilled
+    // on a thread, and serve again from the first graph after the refill
+    void before_graph(ggml_backend_sched_t sched) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

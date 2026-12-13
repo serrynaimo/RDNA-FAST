@@ -1244,6 +1244,24 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
 }
 
+ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    struct vbuffer * buf = galloc->buffers[buffer_id];
+    if (buf == NULL || buf->chunks[0] == NULL || (GGML_VBUFFER_MAX_CHUNKS > 1 && buf->chunks[1] != NULL)) {
+        return NULL;
+    }
+    return buf->chunks[0];
+}
+
+size_t ggml_gallocr_get_plan_size(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    size_t size = 0;
+    for (int c = 0; c < galloc->buf_tallocs[buffer_id]->n_chunks; c++) {
+        size += ggml_dyn_tallocr_max_size(galloc->buf_tallocs[buffer_id], c);
+    }
+    return size;
+}
+
 // utils
 
 static struct ggml_tensor ** ggml_backend_alloc_ctx_tensors_from_buft_collect(

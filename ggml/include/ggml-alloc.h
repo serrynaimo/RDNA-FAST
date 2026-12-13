@@ -73,6 +73,11 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// [TAG_EH_SHARED] the backend buffer of buffer_id when it is one chunk (NULL otherwise), and the bytes of it the
+// current plan reaches (the last reserve's, which ggml_gallocr_alloc_graph keeps while a graph fits it)
+GGML_API ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id);
+GGML_API size_t                ggml_gallocr_get_plan_size(ggml_gallocr_t galloc, int buffer_id);
+
 GGML_API void ggml_gallocr_pin_tensor(ggml_gallocr_t galloc, struct ggml_tensor * t);
 GGML_API void ggml_gallocr_clear_pins(ggml_gallocr_t galloc);
 

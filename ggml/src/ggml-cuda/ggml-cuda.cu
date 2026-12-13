@@ -844,6 +844,7 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    bool owned = true; // ROCmFPX [TAG_EH_SHARED] false: a view of another buffer's memory (that buffer frees it)
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -851,7 +852,9 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        CUDA_CHECK(cudaFree(dev_ptr));
+        if (owned) {
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
     }
 };
 
@@ -1218,6 +1221,18 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+// ROCmFPX [TAG_EH_SHARED] a CUDA buffer over [offset, offset + size) of another CUDA buffer's memory: the same type and
+// calls (copies to and from it stay on the device), freeing it frees nothing. The parent must outlive it.
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_view(ggml_backend_buffer_t parent, size_t offset, size_t size) {
+    if (parent == nullptr || !ggml_backend_buffer_is_cuda(parent) || offset > parent->size || size > parent->size - offset) {
+        return nullptr;
+    }
+    const auto * pctx = (const ggml_backend_cuda_buffer_context *) parent->context;
+    auto * ctx = new ggml_backend_cuda_buffer_context(pctx->device, (char *) pctx->dev_ptr + offset);
+    ctx->owned = false;
+    return ggml_backend_buffer_init(parent->buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
 
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -5600,6 +5615,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     // ROCmFPX [TAG_EXPERT_HANDOFF]
     if (strcmp(name, "ggml_backend_host_mapped_alloc") == 0) {
         return (void *)ggml_backend_cuda_host_mapped_alloc;
+    }
+    if (strcmp(name, "ggml_backend_buffer_view") == 0) { // ROCmFPX [TAG_EH_SHARED]
+        return (void *)ggml_backend_cuda_buffer_view;
     }
     if (strcmp(name, "ggml_backend_host_mapped_free") == 0) {
         return (void *)ggml_backend_cuda_host_mapped_free;

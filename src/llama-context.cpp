@@ -646,6 +646,25 @@ llama_context::llama_context(
                 sched_need_reserve = true;
             }
             llama_expert_handoff_params ehp;
+            // [TAG_EH_SHARED] what a graph of up to 32 tokens (decode, drafts) needs of each GPU's compute buffer, twice
+            // over plus 32 MiB: the cache fills the rest of it with whole layers. Measured below the op offload batch
+            // (32), so without copies of the host experts, as the cache's small graphs run
+            if (!model.hparams.no_alloc && memory) {
+                const uint32_t n_seqs = cparams.n_seq_max;
+                const uint32_t n_tok  = std::max<uint32_t>(n_seqs, 31/n_seqs*n_seqs);
+                llama_memory_context_ptr mctx = memory->init_full();
+                if (mctx && graph_reserve(n_tok, n_seqs, std::min<uint32_t>(n_tok, std::max<uint32_t>(1, cparams.n_outputs_max)), mctx.get())) {
+                    for (ggml_backend_t be : backend_ptrs) {
+                        if (ggml_backend_dev_type(ggml_backend_get_device(be)) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                            continue;
+                        }
+                        ggml_backend_buffer_t buf = ggml_backend_sched_get_compute_buffer(sched.get(), be);
+                        if (buf != nullptr) {
+                            ehp.shared.push_back({ be, buf, 2*ggml_backend_sched_get_compute_used(sched.get(), be) + ((size_t) 32 << 20) });
+                        }
+                    }
+                }
+            }
             ehp.n_slots          = cparams.expert_cache != 0 ? cparams.expert_cache : -1;
             ehp.budget_bytes     = cparams.expert_cache != 0 ? 0 : cparams.moe_cache_size;
             ehp.vram_reserve_mib = cparams.vram_reserve_mib;
@@ -666,6 +685,16 @@ llama_context::llama_context(
         }
 
         sched_reserve();
+
+        // [TAG_EH_SHARED] the shared banks a graph of up to 32 tokens reaches leave the cache
+        if (expert_handoff && !model.hparams.no_alloc && memory) {
+            const uint32_t n_seqs = cparams.n_seq_max;
+            const uint32_t n_tok  = std::max<uint32_t>(n_seqs, 32/n_seqs*n_seqs);
+            llama_memory_context_ptr mctx = memory->init_full();
+            if (mctx && graph_reserve(n_tok, n_seqs, std::min<uint32_t>(n_tok, std::max<uint32_t>(1, cparams.n_outputs_max)), mctx.get())) {
+                expert_handoff->shared_verify(sched.get(), true);
+            }
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -1046,6 +1075,11 @@ void llama_context::sched_reserve() {
                 val(n_splits_pp, n_splits_tg).c_str(),
                 val(n_inputs_pp, n_inputs_tg).c_str(),
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
+    }
+
+    // [TAG_EH_SHARED] a new compute buffer: the shared banks were in the old one
+    if (expert_handoff) {
+        expert_handoff->shared_verify(sched.get(), false);
     }
 
     const int64_t t_end_us = ggml_time_us();
@@ -3360,6 +3394,9 @@ ggml_status llama_context::graph_compute(
 
     // [TAG_EXPERT_HANDOFF] the host pool must be spinning before the device sends it a layer
     if (expert_handoff) {
+        // [TAG_EH_SHARED] the graph is allocated (every graph of this scheduler runs through here, K-shifts too):
+        // the shared banks its plan reaches leave the cache before it overwrites them
+        expert_handoff->before_graph(sched.get());
         expert_handoff->check();
         expert_handoff->wake();
     }

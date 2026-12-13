@@ -394,12 +394,31 @@ struct llama_expert_handoff::impl {
         // [TAG_EH_FULL] the cache holds every expert of the group's layers: fill() puts them in (layer, expert) order, so
         // each layer's experts are a contiguous run of the banks in expert order, read in place (use() is false)
         bool    full       = false;
+        // [TAG_EH_SHARED] one layer whose banks lie in its GPU's compute buffer at [off, end): it serves (0) until a
+        // graph's plan reaches off; then its slots go to the miss slot (1, dropped), a thread refills them (2) and once
+        // it is done (3) they come back from the next graph that leaves them alone
+        bool    shared     = false;
+        size_t  off        = 0;
+        size_t  end        = 0;
+        mutable std::atomic<int32_t> state{0};
+
+        group() = default;
+        group(const group & o) : id(o.id), ref(o.ref), layers(o.layers), banks(o.banks), host_bytes(o.host_bytes),
+            slot_bytes(o.slot_bytes), n_slots(o.n_slots), n_expert(o.n_expert), full(o.full), shared(o.shared),
+            off(o.off), end(o.end), state(o.state.load()) {}
+        group & operator=(const group & o) {
+            id = o.id; ref = o.ref; layers = o.layers; banks = o.banks; host_bytes = o.host_bytes; slot_bytes = o.slot_bytes;
+            n_slots = o.n_slots; n_expert = o.n_expert; full = o.full; shared = o.shared; off = o.off; end = o.end;
+            state = o.state.load();
+            return *this;
+        }
     };
 
     struct layer {
         int32_t ig = -1;
         ggml_tensor * slot_map = nullptr;           // device I32 [1, n_expert]
         mutable std::vector<int32_t> slots;         // host copy, miss slot for the experts not cached (adapt() changes it)
+        std::vector<int32_t> slots_ok;              // [TAG_EH_SHARED] the slots of a shared layer while it serves
         std::vector<ggml_tensor *> experts;         // host experts in the order of the banks
         // registration with the host pool (first use)
         mutable int32_t state = 0;                  // 0 = not yet, 1 = ok, -1 = the host cannot compute it
@@ -531,6 +550,29 @@ struct llama_expert_handoff::impl {
     mutable std::atomic<bool>    helper_busy{false};
     mutable uint64_t n_swaps = 0, n_swaps_reported = 0;
 
+    // [TAG_EH_SHARED] per GPU: its compute buffer, the region [lo, size) of it the shared layers' banks fill from the
+    // top, and a view of that region (a buffer of the GPU's type marked as weights, freeing nothing) holding them
+    struct shared_dev {
+        ggml_backend_buffer_t   parent = nullptr;
+        void *                  base   = nullptr; // the compute buffer's base when the banks were placed
+        size_t                  lo     = 0;
+        size_t                  size   = 0;
+        ggml_backend_buffer_ptr view;
+        mutable bool            lost   = false;   // the compute buffer moved: its shared layers stay dropped
+    };
+    std::vector<shared_dev> sdevs;                // [device], empty without shared layers
+    ggml_context_ptr        sctx;                 // the shared layers' banks and views
+    using eh_buffer_view_t = ggml_backend_buffer_t (*)(ggml_backend_buffer_t, size_t, size_t);
+    eh_buffer_view_t        buffer_view = nullptr;
+    mutable std::thread       refill_th;
+    mutable std::atomic<bool> refill_cancel{false};
+    mutable std::vector<int32_t> refill_job;      // the groups the refill thread copies (it reads the list while running)
+    mutable uint64_t n_shared_drops = 0, n_shared_refills = 0, n_shared_drops_rep = 0, n_shared_refills_rep = 0;
+    mutable std::atomic<int64_t>  shared_refill_us{0};
+    mutable std::atomic<uint64_t> shared_refill_bytes{0};
+    mutable int64_t shared_refill_us_rep = 0;
+    mutable uint64_t shared_refill_bytes_rep = 0;
+
     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends,
             const std::vector<ggml_backend_buffer_type_t> & bufts, const llama_expert_handoff_params & params) :
             model(model), params(params), layers(model.layers.size()) {
@@ -659,6 +701,9 @@ struct llama_expert_handoff::impl {
             open_direct_files();
         }
 
+        // [TAG_EH_SHARED] the layers cached whole in the compute buffers leave the groups the budget spreads over
+        plan_shared(host_bytes_total);
+
         // each GPU's budget: its free VRAM less the reserve, or its share of an explicit size (n_slots of the
         // largest expert, or bytes) by the experts of its layers
         {
@@ -697,6 +742,10 @@ struct llama_expert_handoff::impl {
         il_nextn = n_nextn > 0 ? (int32_t) model.layers.size() - n_nextn : (int32_t) model.layers.size();
 
         for (group & g : groups) {
+            if (g.shared) {
+                devices[g.id].n_tensors += g.layers.size(); // its slot map (its banks and views are in sctx)
+                continue;
+            }
             const device & d = devices[g.id];
             const int32_t max_slots = (int32_t) g.layers.size()*g.n_expert;
             const size_t  g_budget  = d.host_bytes > 0 ? (size_t) ((double) d.budget*g.host_bytes/d.host_bytes) : 0;
@@ -716,7 +765,7 @@ struct llama_expert_handoff::impl {
         }
         for (size_t id = 0; id < devices.size(); ++id) {
             device & d = devices[id];
-            if (d.host_bytes == 0) {
+            if (!std::any_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == (int32_t) id; })) {
                 continue;
             }
             ggml_init_params ip = { (d.n_tensors + 2)*ggml_tensor_overhead(), nullptr, true };
@@ -729,9 +778,20 @@ struct llama_expert_handoff::impl {
             ggml_format_name(d.flags,  "expert_cache.flags.%zu",  id);
             ggml_format_name(d.counts, "expert_cache.counts.%zu", id);
         }
+        {
+            size_t n_shared_tensors = 0;
+            for (const group & g : groups) {
+                n_shared_tensors += g.shared ? 2*g.ref.size() : 0;
+            }
+            if (n_shared_tensors > 0) {
+                ggml_init_params ip = { (n_shared_tensors + 1)*ggml_tensor_overhead(), nullptr, true };
+                sctx.reset(ggml_init(ip));
+            }
+        }
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
-            ggml_context * gctx = devices[g.id].ctx.get();
+            // [TAG_EH_SHARED] a shared layer's banks and views go in sctx, its slot map with the cache
+            ggml_context * gctx = g.shared ? sctx.get() : devices[g.id].ctx.get();
             for (const ggml_tensor * t : g.ref) {
                 ggml_tensor * bank = ggml_n_dims(t) >= 3 ?
                     ggml_new_tensor_3d(gctx, t->type, t->ne[0], t->ne[1], g.n_slots + 2) :
@@ -762,7 +822,7 @@ struct llama_expert_handoff::impl {
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, resident };
                     by_name[l.experts[ip]->name] = l.experts[ip]; // [TAG_EH_COPY_ENGINE]
                 }
-                l.slot_map = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 1, g.n_expert);
+                l.slot_map = ggml_new_tensor_2d(devices[g.id].ctx.get(), GGML_TYPE_I32, 1, g.n_expert);
                 ggml_format_name(l.slot_map, "expert_cache.slot_map-%d", il);
                 l.slots.assign(g.n_expert, g.n_slots);
             }
@@ -788,7 +848,15 @@ struct llama_expert_handoff::impl {
             }
         }
         if (!model.hparams.no_alloc) {
+            place_shared();
             fill();
+            for (const group & g : groups) {
+                if (g.shared) {
+                    for (int32_t il : g.layers) {
+                        layers[il].slots_ok = layers[il].slots;
+                    }
+                }
+            }
         }
 
         // the mailbox and the pool
@@ -863,6 +931,7 @@ struct llama_expert_handoff::impl {
     }
 
     ~impl() {
+        refill_join(true); // [TAG_EH_SHARED]
         for (ggml_upload_engine_t e : engines) { // [TAG_EH_COPY_ENGINE]
             if (e) {
                 uapi.free(e);
@@ -1024,8 +1093,9 @@ struct llama_expert_handoff::impl {
             std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return cnt(a) > cnt(b); });
             for (int32_t r = 0; r < g.n_expert; ++r) {
                 const int32_t e = order[r];
-                if (l.slots[e] >= g.n_slots) {
-                    rank.emplace_back(cnt(e), r, il, e);
+                // [TAG_EH_SHARED] every expert of a shared layer, first: its prompts upload it and it refills from here
+                if (g.shared || l.slots[e] >= g.n_slots) {
+                    rank.emplace_back(g.shared ? UINT64_MAX : cnt(e), r, il, e);
                     missed_bytes += weights(il);
                     n_missed++;
                 }
@@ -1275,6 +1345,12 @@ struct llama_expert_handoff::impl {
         }
         if (groups[layers[il].ig].full) {
             return false; // [TAG_EH_FULL] the graph reads the layer's experts in place
+        }
+        // [TAG_EH_SHARED] a shared layer's larger batches upload it (their graphs may overwrite its banks); one that
+        // left the cache runs without the handoff (small graphs may overwrite its miss slot)
+        if (groups[layers[il].ig].shared && !model.hparams.no_alloc &&
+                (n_tokens > n_small || groups[layers[il].ig].state.load() == 4)) {
+            return false;
         }
         if (form.act < 0) {
             return false;
@@ -1669,6 +1745,428 @@ struct llama_expert_handoff::impl {
         }
     }
 
+    // [TAG_EH_SHARED] the layers each GPU caches whole in its compute buffer's region above what graphs of up to
+    // n_small tokens need: first those whose routing is flattest by the profile (the smallest share of their routings
+    // in their 60% most routed experts: a partial cache serves them worst), else the last layers; the first takes the
+    // top of the region. They leave their groups, so the budget spreads over the other layers. The last one gets the
+    // slots that fit if it does not fit whole (at least a quarter of its experts).
+    void plan_shared(size_t & host_bytes_total) {
+        if (params.shared.empty() || model.hparams.no_alloc) {
+            return;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(devices[0].dev);
+        buffer_view = (eh_buffer_view_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_view");
+        if (buffer_view == nullptr) {
+            LLAMA_LOG_WARN("%s: the GPU backend cannot view a buffer: no layers in the compute buffers\n", __func__);
+            return;
+        }
+        const int32_t n_nextn = (int32_t) model.hparams.n_layer_nextn;
+        const int32_t il_last = n_nextn > 0 ? (int32_t) model.layers.size() - n_nextn : (int32_t) model.layers.size();
+        ggml_init_params sp = { 16*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr scratch(ggml_init(sp));
+        std::vector<group> added;
+        sdevs.resize(devices.size());
+        for (size_t id = 0; id < devices.size(); ++id) {
+            device & d = devices[id];
+            const auto it = std::find_if(params.shared.begin(), params.shared.end(),
+                [&](const llama_expert_handoff_params::shared_region & s) { return s.backend == d.backend; });
+            if (it == params.shared.end() || it->buf == nullptr || d.host_bytes == 0 || ggml_backend_buffer_is_host(it->buf)) {
+                continue;
+            }
+            const size_t size  = ggml_backend_buffer_get_size(it->buf);
+            const size_t align = std::max<size_t>(ggml_backend_buffer_get_alignment(it->buf), 256);
+            const size_t lo    = (it->lo + align - 1)/align*align;
+            if (lo >= size) {
+                continue;
+            }
+            struct cand { double flat; int32_t il; size_t ig; };
+            std::vector<cand> cands;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                if (groups[ig].id != (int32_t) id) {
+                    continue;
+                }
+                for (int32_t il : groups[ig].layers) {
+                    if (il >= il_last) {
+                        continue;
+                    }
+                    double flat = 1e-3*il; // no profile: the last layers first
+                    if ((size_t) il < profile_counts.size() && !profile_counts[il].empty()) {
+                        std::vector<uint64_t> c = profile_counts[il];
+                        std::sort(c.begin(), c.end(), std::greater<uint64_t>());
+                        uint64_t all = 0, top = 0;
+                        for (size_t e = 0; e < c.size(); ++e) {
+                            all += c[e];
+                            top += e < c.size()*6/10 ? c[e] : 0;
+                        }
+                        if (all > 0) {
+                            flat = 1.0 - (double) top/all + 1e-9*il;
+                        }
+                    }
+                    cands.push_back({ flat, il, ig });
+                }
+            }
+            std::sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) { return a.flat > b.flat; });
+            size_t top = size;
+            for (const cand & c : cands) {
+                group & src = groups[c.ig];
+                const layer & l = layers[c.il];
+                // its banks with n slots and the miss and padding slots, each as the buffer type allocates it, aligned
+                auto bytes_for = [&](int32_t n) {
+                    size_t b = 0;
+                    for (const ggml_tensor * t : l.experts) {
+                        ggml_tensor * bank = ggml_n_dims(t) >= 3 ?
+                            ggml_new_tensor_3d(scratch.get(), t->type, t->ne[0], t->ne[1], n + 2) :
+                            ggml_new_tensor_2d(scratch.get(), t->type, t->ne[0], n + 2);
+                        b += (ggml_backend_buft_get_alloc_size(d.buft, bank) + align - 1)/align*align;
+                    }
+                    ggml_reset(scratch.get());
+                    return b;
+                };
+                const int32_t n_all = src.n_expert;
+                int32_t n = n_all;
+                if (lo + bytes_for(n) > top) {
+                    n = (int32_t) std::min<size_t>(n_all, (top - lo)/src.slot_bytes);
+                    while (n > 0 && lo + bytes_for(n) > top) {
+                        n--;
+                    }
+                    if (n < n_all/4) {
+                        break;
+                    }
+                }
+                const size_t b = bytes_for(n);
+                group g;
+                g.id       = (int32_t) id;
+                g.ref      = l.experts;
+                g.layers   = { c.il };
+                g.n_expert = n_all;
+                g.slot_bytes = src.slot_bytes;
+                for (const ggml_tensor * t : l.experts) {
+                    g.host_bytes += ggml_nbytes(t);
+                }
+                g.n_slots = n;
+                g.shared  = true;
+                g.end     = top;
+                g.off     = top - b;
+                top      -= b;
+                src.layers.erase(std::find(src.layers.begin(), src.layers.end(), c.il));
+                src.host_bytes   -= g.host_bytes;
+                d.host_bytes     -= g.host_bytes;
+                host_bytes_total -= g.host_bytes;
+                added.push_back(g);
+                if (n < n_all) {
+                    break;
+                }
+            }
+            if (top < size) {
+                shared_dev & s = sdevs[id];
+                s.parent = it->buf;
+                s.base   = ggml_backend_buffer_get_base(it->buf);
+                s.lo     = lo;
+                s.size   = size;
+            }
+        }
+        groups.erase(std::remove_if(groups.begin(), groups.end(), [](const group & g) { return g.layers.empty(); }), groups.end());
+        groups.insert(groups.end(), added.begin(), added.end());
+        if (added.empty()) {
+            sdevs.clear();
+        }
+    }
+
+    // [TAG_EH_SHARED] the shared layers' banks into each GPU's compute buffer, through a view of its region
+    void place_shared() {
+        for (size_t id = 0; id < sdevs.size(); ++id) {
+            shared_dev & s = sdevs[id];
+            if (s.parent == nullptr) {
+                continue;
+            }
+            s.view.reset(buffer_view(s.parent, s.lo, s.size - s.lo));
+            if (!s.view) {
+                throw std::runtime_error("expert handoff: cannot view the compute buffer");
+            }
+            ggml_backend_buffer_set_usage(s.view.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            uint8_t * vbase = (uint8_t *) ggml_backend_buffer_get_base(s.view.get());
+            const size_t align = std::max<size_t>(ggml_backend_buffer_get_alignment(s.parent), 256);
+            size_t n_layers = 0, bytes = 0;
+            for (group & g : groups) {
+                if (!g.shared || g.id != (int32_t) id) {
+                    continue;
+                }
+                size_t at = g.off - s.lo;
+                for (ggml_tensor * bank : g.banks) {
+                    GGML_ASSERT(ggml_backend_tensor_alloc(s.view.get(), bank, vbase + at) == GGML_STATUS_SUCCESS);
+                    ggml_backend_tensor_memset(bank, 0, 0, ggml_nbytes(bank));
+                    at += (ggml_backend_buft_get_alloc_size(devices[id].buft, bank) + align - 1)/align*align;
+                }
+                GGML_ASSERT(s.lo + at <= g.end);
+                n_layers += g.layers.size();
+                bytes    += g.end - g.off;
+            }
+            LLAMA_LOG_WARN("%s: %s: %zu layers cached whole in the compute buffer (%.0f MiB above %.0f of its %.0f MiB)\n", __func__,
+                ggml_backend_dev_name(devices[id].dev), n_layers, bytes/1048576.0, s.lo/1048576.0, s.size/1048576.0);
+        }
+        if (sctx) {
+            for (ggml_tensor * t = ggml_get_first_tensor(sctx.get()); t != nullptr; t = ggml_get_next_tensor(sctx.get(), t)) {
+                if (t->view_src != nullptr && t->buffer == nullptr) {
+                    ggml_backend_view_init(t);
+                }
+            }
+        }
+    }
+
+    // [TAG_EH_SHARED] the device's compute buffer is no longer the one the banks were placed in
+    bool shared_moved(size_t id, ggml_backend_sched_t sched) const {
+        const shared_dev & s = sdevs[id];
+        ggml_backend_buffer_t cur = ggml_backend_sched_get_compute_buffer(sched, devices[id].backend);
+        return cur != s.parent || ggml_backend_buffer_get_base(cur) != s.base || ggml_backend_buffer_get_size(cur) < s.size;
+    }
+
+    // [TAG_EH_SHARED] the refill thread stops (cancel) or has finished; groups it left unfinished are dropped again
+    void refill_join(bool cancel) const {
+        if (!refill_th.joinable()) {
+            return;
+        }
+        if (cancel) {
+            refill_cancel.store(true);
+        }
+        refill_th.join();
+        refill_cancel.store(false);
+        for (int32_t ig : refill_job) {
+            int32_t st = 2;
+            groups[ig].state.compare_exchange_strong(st, 1);
+        }
+        refill_job.clear();
+    }
+
+    // [TAG_EH_SHARED] the experts of shared groups ig go to the miss slot (the device has finished what it queued)
+    void shared_set_slots(const std::vector<int32_t> & igs, bool serve) const {
+        std::lock_guard<std::mutex> lk(mtx);
+        std::vector<int32_t> touched;
+        for (int32_t ig : igs) {
+            const group & g = groups[ig];
+            for (int32_t il : g.layers) {
+                if (serve) {
+                    layers[il].slots = layers[il].slots_ok;
+                } else {
+                    layers[il].slots.assign(g.n_expert, g.n_slots);
+                }
+                touched.push_back(il);
+            }
+        }
+        upload_slot_maps(touched);
+    }
+
+    // [TAG_EH_SHARED] zeros in the miss and padding slots of the dropped groups (a graph may have overwritten them;
+    // the graphs that send these layers to the host read the miss slot); call with the device idle
+    mutable std::atomic<bool> shared_zero_pending{false};
+    void shared_zero() const {
+        if (!shared_zero_pending.exchange(false)) {
+            return;
+        }
+        for (const group & g : groups) {
+            const int32_t st = g.state.load();
+            if (!g.shared || st == 0 || st == 4) {
+                continue;
+            }
+            for (ggml_tensor * bank : g.banks) {
+                const size_t es = eh_expert_stride(bank);
+                ggml_backend_tensor_memset(bank, 0, (size_t) g.n_slots*es, 2*es);
+            }
+        }
+    }
+
+    // [TAG_EH_SHARED] a device's shared layers leave the cache for good (their banks' memory is gone or reachable by
+    // small graphs): they run without the handoff (use() is false), their experts stay in the resident copy
+    void shared_lose(size_t id, const char * why) const {
+        refill_join(true);
+        std::vector<int32_t> igs;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            if (groups[ig].shared && groups[ig].id == (int32_t) id && groups[ig].state.load() != 4) {
+                groups[ig].state.store(4);
+                igs.push_back((int32_t) ig);
+            }
+        }
+        shared_set_slots(igs, false);
+        sdevs[id].lost = true;
+        LLAMA_LOG_WARN("%s: %s: the %zu layers cached in the compute buffer leave the cache: %s\n", __func__,
+            ggml_backend_dev_name(devices[id].dev), igs.size(), why);
+    }
+
+    void shared_verify(ggml_backend_sched_t sched, bool small) const {
+        for (size_t id = 0; id < sdevs.size(); ++id) {
+            const shared_dev & s = sdevs[id];
+            if (!s.view || s.lost) {
+                continue;
+            }
+            if (shared_moved(id, sched)) {
+                shared_lose(id, "the compute buffer was reallocated");
+                continue;
+            }
+            if (!small) {
+                continue;
+            }
+            const size_t used = ggml_backend_sched_get_compute_used(sched, devices[id].backend);
+            std::vector<int32_t> igs;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                const group & g = groups[ig];
+                if (g.shared && g.id == (int32_t) id && g.off < used) {
+                    g.state.store(4);
+                    igs.push_back((int32_t) ig);
+                }
+            }
+            if (!igs.empty()) {
+                shared_set_slots(igs, false);
+                LLAMA_LOG_WARN("%s: %s: a graph of %d tokens needs %.0f MiB of the compute buffer: %zu of the layers cached there "
+                    "leave the cache\n", __func__, ggml_backend_dev_name(devices[id].dev), (int) n_small, used/1048576.0, igs.size());
+            }
+        }
+    }
+
+    void before_graph(ggml_backend_sched_t sched) const {
+        if (sdevs.empty()) {
+            return;
+        }
+        std::vector<size_t> used(devices.size(), 0);
+        bool any = false;
+        for (size_t id = 0; id < sdevs.size(); ++id) {
+            if (!sdevs[id].view || sdevs[id].lost) {
+                continue;
+            }
+            if (shared_moved(id, sched)) {
+                shared_lose(id, "the compute buffer was reallocated");
+                continue;
+            }
+            used[id] = ggml_backend_sched_get_compute_used(sched, devices[id].backend);
+            any = true;
+        }
+        if (!any) {
+            return;
+        }
+        std::vector<int32_t> hit, dropped, refilled;
+        bool hit_refilling = false;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (!g.shared || sdevs[g.id].lost) {
+                continue;
+            }
+            const int32_t st = g.state.load();
+            if (st == 4) {
+                continue;
+            }
+            if (used[g.id] > g.off) {
+                if (st != 1) {
+                    hit.push_back((int32_t) ig);
+                    hit_refilling = hit_refilling || st == 2;
+                }
+            } else if (st == 1) {
+                dropped.push_back((int32_t) ig);
+            } else if (st == 3) {
+                refilled.push_back((int32_t) ig);
+            }
+        }
+        auto sync = [&]() {
+            for (const device & d : devices) {
+                if (d.ctx) {
+                    ggml_backend_synchronize(d.backend);
+                }
+            }
+        };
+        if (!hit.empty()) {
+            // this graph overwrites their banks: a refill writing there stops, the graphs queued before finish, then
+            // their experts go to the miss slot (this graph uploads them: use() keeps shared layers off the handoff)
+            if (hit_refilling) {
+                refill_join(true);
+            }
+            sync();
+            std::vector<int32_t> serving;
+            for (int32_t ig : hit) {
+                if (groups[ig].state.exchange(1) == 0) {
+                    serving.push_back(ig);
+                }
+            }
+            shared_set_slots(serving, false);
+            n_shared_drops += hit.size();
+            shared_zero_pending.store(true);
+        }
+        if (hit.empty() && shared_zero_pending.load()) {
+            sync();
+            shared_zero();
+        }
+        if (!refilled.empty()) {
+            sync();
+            for (int32_t ig : refilled) {
+                groups[ig].state.store(0);
+            }
+            shared_set_slots(refilled, true);
+            n_shared_refills += refilled.size();
+        }
+        if (!dropped.empty()) {
+            if (refill_th.joinable() && !refill_running.load()) {
+                refill_join(false);
+            }
+            if (!refill_th.joinable()) {
+                // the graph that overwrote them has finished before their miss slots are cleared and the copies start
+                sync();
+                shared_zero_pending.store(true);
+                shared_zero();
+                for (int32_t ig : dropped) {
+                    groups[ig].state.store(2);
+                }
+                refill_job = dropped;
+                refill_running.store(true);
+                refill_th = std::thread([this] { refill_main(); });
+            }
+        }
+    }
+
+    // [TAG_EH_SHARED] the refill thread: each group's experts from the resident copy (else the tensor) into its slots,
+    // in runs of consecutive experts up to 32 MiB, through the device's per-thread stream; a group done is refilled (3)
+    mutable std::atomic<bool> refill_running{false};
+    void refill_main() const {
+        const int64_t t0 = ggml_time_us();
+        uint64_t bytes = 0;
+        const size_t run_max = (size_t) 32 << 20;
+        for (int32_t ig : refill_job) {
+            const group & g = groups[ig];
+            bool ok = true;
+            for (int32_t il : g.layers) {
+                const layer & l = layers[il];
+                for (size_t ip = 0; ip < l.experts.size() && ok; ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    const size_t es = eh_expert_stride(w);
+                    for (int64_t e = 0; e < g.n_expert && ok; ) {
+                        const int32_t s0 = l.slots_ok[e];
+                        if (s0 >= g.n_slots) {
+                            e++;
+                            continue;
+                        }
+                        const uint8_t * r   = (const uint8_t *) resident(il, ip, e);
+                        const uint8_t * src = r ? r : (const uint8_t *) w->data + (size_t) e*es;
+                        int64_t n = 1;
+                        while (e + n < g.n_expert && l.slots_ok[e + n] == s0 + n && (size_t) (n + 1)*es <= run_max) {
+                            const uint8_t * rn = (const uint8_t *) resident(il, ip, e + n);
+                            const uint8_t * sn = rn ? rn : (const uint8_t *) w->data + (size_t) (e + n)*es;
+                            if ((rn != nullptr) != (r != nullptr) || sn != src + (size_t) n*es) {
+                                break;
+                            }
+                            n++;
+                        }
+                        ggml_backend_tensor_set(g.banks[ip], src, (size_t) s0*es, (size_t) n*es);
+                        bytes += (uint64_t) n*es;
+                        e += n;
+                        ok = !refill_cancel.load();
+                    }
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            g.state.store(3);
+        }
+        shared_refill_us    += ggml_time_us() - t0;
+        shared_refill_bytes += bytes;
+        refill_running.store(false);
+    }
+
     // Every adapt_every decode graphs: the routing counts since the last round are added to the decayed usage; in
     // each layer, the most used experts the cache misses (used at least twice) replace the least used ones it holds
     // while the gain is at least 1.5 uses; the best adapt_swaps of all layers go. The evicted experts leave the slot
@@ -1733,7 +2231,7 @@ struct llama_expert_handoff::impl {
         const float min_gain = 1.5f;
         for (int32_t il = 0; il < il_nextn && il < (int32_t) layers.size(); ++il) {
             const layer & l = layers[il];
-            if (l.ig < 0 || l.state != 1) {
+            if (l.ig < 0 || l.state != 1 || groups[l.ig].shared) { // [TAG_EH_SHARED] cached whole or dropped
                 continue;
             }
             const group & g = groups[l.ig];
@@ -1774,6 +2272,9 @@ struct llama_expert_handoff::impl {
             };
             for (size_t ig = 0; ig < groups.size(); ++ig) {
                 const group & g = groups[ig];
+                if (g.shared) {
+                    continue; // [TAG_EH_SHARED] all of it stays in the copy (the refills read it)
+                }
                 std::vector<std::tuple<float, int32_t, int32_t>> rin, rout, rcold; // usage, il, e
                 for (int32_t il : g.layers) {
                     const layer & l = layers[il];
@@ -1986,6 +2487,18 @@ struct llama_expert_handoff::impl {
                 up_last = us;
                 n_up_graphs_last = n_up_graphs;
             }
+            // [TAG_EH_SHARED]
+            if (n_shared_drops != n_shared_drops_rep || n_shared_refills != n_shared_refills_rep) {
+                const int64_t  us = shared_refill_us.load();
+                const uint64_t b  = shared_refill_bytes.load();
+                LLAMA_LOG_WARN("%s: layers in the compute buffer: %" PRIu64 " dropped for larger graphs, %" PRIu64 " back; "
+                    "refills copied %.2f GB in %.1f s\n", __func__, n_shared_drops - n_shared_drops_rep,
+                    n_shared_refills - n_shared_refills_rep, (b - shared_refill_bytes_rep)/1e9, (us - shared_refill_us_rep)/1e6);
+                n_shared_drops_rep      = n_shared_drops;
+                n_shared_refills_rep    = n_shared_refills;
+                shared_refill_us_rep    = us;
+                shared_refill_bytes_rep = b;
+            }
             n_swaps_reported = n_swaps;
             n_ram_swaps_reported = n_ram_swaps;
             // the estimates of host_sooner(): the share of routed experts the host computed, its bytes per second
@@ -2079,6 +2592,15 @@ void llama_expert_handoff::idle() const {
     if (pimpl->host) {
         pimpl->api.idle(pimpl->host);
     }
+    pimpl->shared_zero(); // [TAG_EH_SHARED] the graphs are done: an MTP draft context may read the miss slots next
+}
+
+void llama_expert_handoff::shared_verify(ggml_backend_sched_t sched, bool small) const {
+    pimpl->shared_verify(sched, small);
+}
+
+void llama_expert_handoff::before_graph(ggml_backend_sched_t sched) const {
+    pimpl->before_graph(sched);
 }
 
 void llama_expert_handoff::check() const {
