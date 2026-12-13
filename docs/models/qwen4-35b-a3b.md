@@ -62,7 +62,7 @@ the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 ## Speed
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, v1.2.6 (build 14057), 14 December 2026: the command above
-without `--cache-disk`, greedy answers, the best of two fresh starts.
+without `--cache-disk`, greedy answers, the best of two fresh starts; the code-edit row is the README's bench.
 
 | | |
 | --- | ---: |
@@ -71,13 +71,13 @@ without `--cache-disk`, greedy answers, the best of two fresh starts.
 | 93k-token prompt | 2,155 t/s |
 | Answers | 93.9 t/s |
 | Answers after a 15k-token prompt, the other slot holding a conversation | 85.6 t/s |
+| Code edits that copy the prompt, with n-gram drafting | 354 t/s |
 | Two requests at once | 163 t/s together |
 | VRAM | 18.6 GB, plus 2.0 GB of pinned buffers in shared memory; nothing spilled |
 
 Without the SSD cache, the two-agent session of the README's [Speed](../../README.md#speed) section takes 49 s, with
-prompts at 2,118-2,202 t/s and answers at 90-92 t/s, as with Lucebox's fine-tune. The README's 55 s against LM
-Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weights) was measured with Lucebox's fine-tune on v1.2.5 with the SSD
-cache on.
+prompts at 2,118-2,202 t/s and answers at 90-92 t/s, as with Lucebox's fine-tune. With the SSD cache on, it takes
+the README's 52 s against LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weights).
 
 ## What we learned
 

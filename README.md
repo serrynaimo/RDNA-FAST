@@ -16,7 +16,7 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 - **Faster agent loops than LM Studio on the same card.** Leveraging ROCm 10
   and weeks of kernel optimization for maximum performance. With Qwen4
   35B-A3B and the same context, even on a slightly bigger quant, a scripted
-  two-agent session finishes in 55 s instead of 114 s. [Numbers](#speed)
+  two-agent session finishes in 52 s instead of 114 s. [Numbers](#speed)
 
 - **Fast Multi-token prediction.** The model's own MTP head drafts tokens
   ahead. When an answer repeats text from the prompt, as code edits do, n-gram
@@ -74,23 +74,21 @@ identical prompts (14 requests; an orchestrator grows from 4k to 41k tokens, a
 
 | | LM Studio | this runtime |
 |---|---:|---:|
-| **the session, wall-clock** | **114 s** | **55 s** |
-| prefill t/s, cold 4k prompt | 924 | 1,893 |
-| prefill t/s, 4.3k new tokens at 17k depth | 902 | 1,938 |
-| prefill t/s, 4.0k new tokens at 41k depth | 768 | 1,910 |
-| decode t/s at 4k depth | 43.5 | 86.8 |
-| decode t/s at 17k depth | 42.5 | 88.6 |
-| decode t/s at 41k depth | 40.7 | 89.7 |
-| decode t/s, text copy boost: code edit that copies the prompt | no option | 364 |
+| **the session, wall-clock** | **114 s** | **52 s** |
+| prefill t/s, cold 4k prompt | 924 | 2,026 |
+| prefill t/s, 4.3k new tokens at 17k depth | 902 | 2,120 |
+| prefill t/s, 4.0k new tokens at 41k depth | 768 | 2,156 |
+| decode t/s at 4k depth | 43.5 | 91.3 |
+| decode t/s at 17k depth | 42.5 | 90.6 |
+| decode t/s at 41k depth | 40.7 | 91.7 |
+| decode t/s, text copy boost: code edit that copies the prompt | no option | 354 |
 
-<sub>5 and 13 December 2026. Both run Qwen4 35B-A3B at `-c 131072` with flash
+<sub>5 and 14 December 2026. Both run Qwen4 35B-A3B at `-c 131072` with flash
 attention, a q4_0 KV cache and two sessions, the best of two runs for each
-value; this runtime on Lucebox's LuceQwen4-35B-Fast UD-Q4_K_XL (36.2 GB, a
+value; this runtime on UkisAI's Swift Qwen4 35B-A3B Q4_K_XL (36.2 GB, a
 fine-tune of Qwen4 35B-A3B in the tensor types of Unsloth's UD-Q4_K_XL), LM
 Studio on Unsloth's UD-Q4_K_M (35.2 GB). Every request of the session writes
 its full token count, so the fine-tune's shorter thinking does not shorten it.
-Our pick, UkisAI's Swift Qwen4 35B-A3B, has the same tensor types and runs at
-the same speed.
 LM Studio is its ROCm llama.cpp runtime 2.86.0 with batch 2048 / 1024 and
 30% of the expert layers on the CPU, its fastest setting on this machine: with
 fewer the model spills out of VRAM, its MoE expert cache fits in RAM only beside
@@ -104,18 +102,18 @@ drafting.</sub>
 **Which file.** We recommend UkisAI's Swift Qwen4 35B-A3B, a fine-tune of
 Qwen4 35B-A3B that thinks about half as much and, in UkisAI's benchmarks,
 scores higher on agentic coding and coding. Its Q4_K_XL keeps 67% of the
-experts in VRAM and runs at the speed of Lucebox's fine-tune above. On four
-tool-calling tasks it solved 12 of 12. Against Qwen's BF16 on our agent text
-its mean KL divergence is 0.049, the fine-tuning counted in; Unsloth's
-UD-Q5_K_M of Qwen's own weights scores 0.041 and UD-Q4_K_M 0.044.
+experts in VRAM and ran the session above. On four tool-calling tasks it
+solved 12 of 12. Against Qwen's BF16 on our agent text its mean KL divergence
+is 0.049, the fine-tuning counted in; Unsloth's UD-Q5_K_M of Qwen's own weights
+scores 0.041 and UD-Q4_K_M 0.044.
 [Details](docs/models/qwen4-35b-a3b.md#what-we-learned)
 
 Decode, 450-token answers at temperature 1, the best of nine answers each:
 
 | decode t/s | peak |
 |---|---:|
-| prose | 94.8 |
-| code | 92.8 |
+| prose | 97.7 |
+| code | 96.5 |
 
 Cold prompts, from the recipe's speed table (no SSD cache):
 
@@ -135,8 +133,8 @@ RX 7900 XT and what we learned running it.
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 | **Swift 1.5 27B** IQ4_XS | A dense 27B for agent work, with vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
 
-Not sure? Start with Swift Qwen4 35B-A3B, our pick for agent work, at the speed
-of the LM Studio comparison under [Speed](#speed).
+Not sure? Start with Swift Qwen4 35B-A3B, the model of the LM Studio comparison
+under [Speed](#speed).
 
 **2. Build** with ROCm 10.2 (Ninja; about 6 minutes). AMD ships ROCm 10 for
 Windows as a tarball, without an installer:
