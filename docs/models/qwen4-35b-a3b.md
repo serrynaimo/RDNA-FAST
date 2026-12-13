@@ -49,23 +49,22 @@ the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 
 ## Speed
 
-RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, build 13933, 6 December 2026: the command above without
-`--cache-disk`, greedy answers; the code-edit row is the README's bench (v1.2.4, 13 December) at temperature 1,
-with the SSD cache.
+RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, v1.2.5 (build 14048), 13 December 2026: the command above
+without `--cache-disk`, greedy answers; the code-edit row is the README's bench at temperature 1, with the SSD cache.
 
 | | |
 | --- | ---: |
-| 3.8k-token prompt | 1,906 t/s |
-| 15k-token prompt | 1,976 t/s |
-| 93k-token prompt | 1,972 t/s |
-| Answers | 75.1 t/s |
-| Answers after a 15k-token prompt, the other slot holding a conversation | 70.0 t/s |
-| Code edits that copy the prompt, with n-gram drafting | 279 t/s |
-| Two requests at once | 128 t/s together |
-| VRAM | 18.5 GB, plus 1.1 GB of pinned buffers in shared memory; nothing spilled |
+| 3.8k-token prompt | 1,887 t/s |
+| 15k-token prompt | 1,947 t/s |
+| 93k-token prompt | 1,952 t/s |
+| Answers | 85.3 t/s |
+| Answers after a 15k-token prompt, the other slot holding a conversation | 76.8 t/s |
+| Code edits that copy the prompt, with n-gram drafting | 261 t/s |
+| Two requests at once | 139 t/s together |
+| VRAM | 18.5 GB, plus 1.2 GB of pinned buffers in shared memory; nothing spilled |
 
 With the SSD cache on, as in the command, the two-agent session of the README's [Speed](../../README.md#speed)
-section takes 58 s, with prompts at 1,787-1,852 t/s and answers at 76-82 t/s; LM Studio takes 114 s with the
+section takes 57 s, with prompts at 1,748-1,824 t/s and answers at 83-87 t/s; LM Studio takes 114 s with the
 smaller UD-Q4_K_M.
 
 ## What we learned
@@ -79,6 +78,12 @@ smaller UD-Q4_K_M.
   13933, 6 December 2026), `-ub 2048` read prompts 42-47% faster than `-ub 1024`: 1,906, 1,976 and 1,972 t/s at 3.8k,
   15k and 93k tokens, against 1,295, 1,381 and 1,389. Answers stayed within 4%. `-ub 4096` made prompts another
   6-16% faster, but its larger compute buffers left 6% fewer experts in VRAM, and answers ran 5-7% slower.
+- **Fewer kernels per answer token.** Each of Qwen4's 80 hyper-connection steps per token ran two small Q8_0
+  products with a scale, an activation and the mix as separate kernels; v1.2.5 runs them as two. The MoE gate, up and
+  GLU now run as one launch beside the expert handoff too (a view of the expert cache had kept them apart). On the
+  UD-Q5_K_M, greedy answers went from 81.1 to 85.3 t/s, two requests at once from 131 to 139 t/s, prompts unchanged.
+  On a 3-bit quant whose experts all fit in VRAM, the handoff now reads them in place: answers 10% faster, 8k-token
+  prompts 23% faster, with no expert uploads.
 - **The n-gram table stays on the SSD.** `-ot per_layer_token_embd=CPU` keeps the 15.4 GB table out of VRAM and RAM,
   and each token reads its rows from the file. Windows ran those reads one at a time on the file's handle, which
   capped prompts near 540 t/s; RDNA-FAST keeps 16 reads in flight per thread.

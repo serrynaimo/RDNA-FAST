@@ -46,7 +46,8 @@ Windows the first GPU work after that waits for the driver. Every expert-handoff
 ## Speed
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above (with the MTP draft), 3 December 2026
-(v1.1.0).
+(v1.1.0). The two-agent session and the temperature-1 answers: v1.2.5 (build 14048), 13 December, the status page's
+bench without the SSD cache, the better of its two sessions.
 
 | | |
 | --- | ---: |
@@ -55,9 +56,10 @@ RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above (with t
 | Answers, short | 38.4-49.9 t/s |
 | Answers, copying a 1,200-token text | 83.2 t/s |
 | Answers after a 4k-token prompt | 45.9 t/s |
-| Two-agent session (14 requests) | 301 s |
-| Two-agent session: prompts at 4k / 17k / 41k depth | 354 / 455 / 468 t/s |
-| Two-agent session: answers at 4k / 17k / 41k depth | 41.9 / 43.2 / 49.1 t/s |
+| Answers at temperature 1, prose / code (median of nine) | 47.0 / 63.2 t/s |
+| Two-agent session (14 requests) | 163 s |
+| Two-agent session: prompts at 4k / 17k / 41k depth | 954 / 913 / 962 t/s |
+| Two-agent session: answers at 4k / 17k / 41k depth | 49.9 / 53.1 / 50.9 t/s |
 
 ## What we learned
 
@@ -79,4 +81,7 @@ RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above (with t
 - **Small inputs in one upload.** The decode work for Inkling 2 Mini (a step's small inputs uploaded by one kernel,
   Q8_0 products on the 32-bit activations) cut Flash-Next's time per verify pass by 18% (67 to 55 ms): answers in the
   two-agent session 12-38% faster, copied text 10%, the session 310 to 301 s.
+- **Gate, up and GLU in one launch.** A view of the expert cache sat between the gate and up products and kept them
+  from running fused with the GLU. Since v1.2.5 they run as one launch: answers 6-8% faster (prose 43.6 to 47.0 t/s,
+  code 59.9 to 63.2), the two-agent session 166 to 163 s.
 - **Vision:** the repository has a `mmproj` for this model; we haven't tested it.

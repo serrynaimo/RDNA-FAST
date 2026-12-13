@@ -15,7 +15,7 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 - **Faster agent loops than LM Studio on the same card.** Leveraging ROCm 10
   and weeks of kernel optimization for maximum performance. With the same
   model and context, even on a bigger quant, a scripted two-agent session
-  finishes in 59 s instead of 114 s. [Numbers](#speed)
+  finishes in 57 s instead of 114 s. [Numbers](#speed)
 
 - **Fast Multi-token prediction.** The model's own MTP head drafts tokens
   ahead. When an answer repeats text from the prompt, as code edits do, n-gram
@@ -72,14 +72,14 @@ identical prompts (14 requests; an orchestrator grows from 4k to 41k tokens, a
 
 | | LM Studio | this runtime |
 |---|---:|---:|
-| **the session, wall-clock** | **114 s** | **58 s** |
-| prefill t/s, cold 4k prompt | 924 | 1,787 |
-| prefill t/s, 4.3k new tokens at 17k depth | 902 | 1,852 |
-| prefill t/s, 4.0k new tokens at 41k depth | 768 | 1,805 |
-| decode t/s at 4k depth | 43.5 | 76.2 |
-| decode t/s at 17k depth | 42.5 | 78.2 |
-| decode t/s at 41k depth | 40.7 | 82.1 |
-| decode t/s, text copy boost: code edit that copies the prompt | no option | 279 |
+| **the session, wall-clock** | **114 s** | **57 s** |
+| prefill t/s, cold 4k prompt | 924 | 1,776 |
+| prefill t/s, 4.3k new tokens at 17k depth | 902 | 1,748 |
+| prefill t/s, 4.0k new tokens at 41k depth | 768 | 1,824 |
+| decode t/s at 4k depth | 43.5 | 83.0 |
+| decode t/s at 17k depth | 42.5 | 84.6 |
+| decode t/s at 41k depth | 40.7 | 86.8 |
+| decode t/s, text copy boost: code edit that copies the prompt | no option | 261 |
 
 <sub>5 and 13 December 2026. Both run Qwen4 35B-A3B at `-c 131072` with flash
 attention, a q4_0 KV cache and two sessions, the best of two runs for each
@@ -104,14 +104,14 @@ Decode, 450-token answers at temperature 1, the best of nine answers each:
 
 | decode t/s | peak |
 |---|---:|
-| prose | 87.0 |
-| code | 83.8 |
+| prose | 89.9 |
+| code | 85.7 |
 
 Cold prompts, from the recipe's speed table (no SSD cache):
 
 | | 3.8k | 15k | 93k |
 |---|---:|---:|---:|
-| prefill t/s, average over the prompt | 1,906 | 1,976 | 1,972 |
+| prefill t/s, average over the prompt | 1,887 | 1,947 | 1,952 |
 
 ## Quick start
 
@@ -120,8 +120,8 @@ RX 7900 XT and what we learned running it.
 
 | Model | Good for | Download | Context on 20 GB | Answers | |
 |---|---|---:|---:|---:|---|
-| **Qwen4 35B-A3B** Q5_K_M | Agent work and long documents: Qwen's 35B MoE with vision and the fastest long prompts here; needs 32 GB of RAM | 42.4 GB | 128k | ~79 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
-| **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 35-55 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
+| **Qwen4 35B-A3B** Q5_K_M | Agent work and long documents: Qwen's 35B MoE with vision and the fastest long prompts here; needs 32 GB of RAM | 42.4 GB | 128k | ~85 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
+| **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 40-65 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 | **Swift 1.5 27B** IQ4_XS | A dense 27B for agent work, with vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
 
