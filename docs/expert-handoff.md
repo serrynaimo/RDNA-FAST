@@ -199,7 +199,9 @@ Scale a file first if its share of the mix should be smaller than its raw counts
 - **The compute buffer's idle part.** The compute buffer is sized for a full prompt batch at full depth, but answers
   use a few MiB of it. Whole layers of experts live in the rest; a prompt batch that needs the space uploads those
   layers from the RAM copy, which holds all their experts, and a thread copies them back once it has run (1 GB in
-  0.1 s). With LuceQwen4 at `-ub 4096`, four layers live there and 67% of the experts stay in VRAM instead of 62%.
+  0.1 s). With LuceQwen4 at `-ub 4096`, nearly four layers live there and 67% of the experts stay in VRAM instead of 62%.
+  This needs a RAM copy with room for every expert the VRAM cache misses; where RAM runs out first, as with Flash-Next
+  on 32 GB, the layers stay in the regular cache.
 
 ## Streaming from the SSD
 

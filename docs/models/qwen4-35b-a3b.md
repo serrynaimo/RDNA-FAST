@@ -77,9 +77,9 @@ Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weights) was measured on v1.2.5 wi
 ## What we learned
 
 - **Expert handoff makes 128k fit.** Without its n-gram table the UD-Q4_K_XL holds 24.7 GB of weights, more than the
-  card has beside 128k of context and two slots. 6,895 of the 10,240 routed experts (67%) stay in VRAM while it
-  answers, four layers of them whole in the part of the compute buffer that only prompt batches use; the CPU computes
-  the others from a 9.3 GB copy in locked RAM, which also holds those four layers for the prompts. The cache swaps in
+  card has beside 128k of context and two slots. 6,825 of the 10,240 routed experts (67%) stay in VRAM while it
+  answers, nearly four layers of them in the part of the compute buffer that only prompt batches use; the CPU computes
+  the others from a 9.3 GB copy in locked RAM, which also holds those layers for the prompts. The cache swaps in
   the experts the conversation uses: with
   the UD-IQ4_XS, the VRAM hit rate rose from about 76% to 91% within the first minute.
 - **Prompts in batches of 4096 tokens.** Every prompt batch uploads the experts the VRAM cache misses, about 10 GB
