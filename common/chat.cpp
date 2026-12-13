@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <iomanip>
@@ -1834,7 +1835,7 @@ static void chat_mark_continuation(common_chat_prompt & prompt, const std::strin
         size_t pos;
         size_t len;
     };
-    std::vector<span> spans;
+    std::deque<span> spans;
     size_t end = generation_prompt.size();
     for (const std::string & text : { msg.render_content(), msg.reasoning_content }) {
         if (text.empty() || end < text.size()) {
@@ -1842,7 +1843,7 @@ static void chat_mark_continuation(common_chat_prompt & prompt, const std::strin
         }
         const size_t pos = generation_prompt.rfind(text, end - text.size());
         if (pos != std::string::npos) {
-            spans.insert(spans.begin(), { pos, text.size() });
+            spans.push_front({ pos, text.size() });
             end = pos;
         }
     }
