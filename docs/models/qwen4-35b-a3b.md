@@ -20,8 +20,6 @@ and two slots; more than half of the experts stay in VRAM, the CPU computes the 
   [part 3 of Unsloth's BF16](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf)
   (41.0 GB, nothing but the table). Swift's table holds the same bytes as Qwen's, so this is Swift's table at full
   precision. `--ple` loads it from any folder or drive.
-- Lucebox's LuceQwen4-35B-Fast UD-Q4_K_XL, another fine-tune that thinks less, the same size and speed
-  ([part 1](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/blob/main/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00001-of-00002.gguf)).
 - Qwen's own weights, the closest to BF16: Unsloth's UD-Q5_K_M, 27.0 GB
   ([part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf)),
   or the smaller UD-Q4_K_M, 23.7 GB
@@ -78,8 +76,8 @@ the README's bench. The BF16 table reads prompts within 4% and answers within 2%
 | VRAM | 18.6 GB, plus 2.0 GB of pinned buffers in shared memory; nothing spilled |
 
 Without the SSD cache, the two-agent session of the README's [Speed](../../README.md#speed) section takes 49 s, with
-prompts at 2,118-2,202 t/s and answers at 90-92 t/s, as with Lucebox's fine-tune. With the SSD cache on, it takes
-the README's 52 s against LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weights).
+prompts at 2,118-2,202 t/s and answers at 90-92 t/s. With the SSD cache on, it takes the README's 52 s against
+LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weights).
 
 ## What we learned
 
@@ -95,7 +93,7 @@ the README's 52 s against LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weigh
   15k and 93k tokens, against 1,295, 1,381 and 1,389. Answers stayed within 4%. `-ub 4096` made prompts another
   6-16% faster, but its larger compute buffer left 6% fewer experts in VRAM, and answers ran 5-7% slower. Answers use
   a few MiB of that buffer, so v1.2.6 keeps whole layers of experts in the rest; a prompt batch that needs the space
-  uploads those layers, and they are back 0.1 s after it. With Lucebox's fine-tune, `-ub 4096` on v1.2.6 reads prompts
+  uploads those layers, and they are back 0.1 s after it. On a Q4_K_XL, `-ub 4096` on v1.2.6 reads prompts
   at 2,573, 2,266 and 2,165 t/s against 2,213, 2,044 and 2,007 at `-ub 2048` on v1.2.5, and answers at 93.9 t/s
   instead of 90.7.
 - **Fewer kernels per answer token.** Each of Qwen4's 80 hyper-connection steps per token ran two small Q8_0
@@ -103,8 +101,7 @@ the README's 52 s against LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weigh
   GLU now run as one launch beside the expert handoff too (a view of the expert cache had kept them apart). On the
   UD-Q5_K_M, greedy answers went from 81.1 to 85.3 t/s, two requests at once from 131 to 139 t/s, prompts unchanged.
   v1.2.6 runs the shared expert's gate, up and GLU as one Q8_0 kernel and the router with the shared expert's gate as
-  one launch: 1,250 kernels per token instead of 1,290, and Lucebox's fine-tune's greedy answers went from 90.3 to
-  92.1 t/s.
+  one launch: 1,250 kernels per token instead of 1,290, and a Q4_K_XL's greedy answers went from 90.3 to 92.1 t/s.
   On a 3-bit quant whose experts all fit in VRAM, the handoff now reads them in place: answers 10% faster, 8k-token
   prompts 23% faster, with no expert uploads.
 - **The n-gram table in BF16.** Swift's file holds the table in IQ4_NL, 72 bytes a row; BF16 takes 256, both well
@@ -129,24 +126,11 @@ the README's 52 s against LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weigh
   were slower still. `--spec-type ngram-map-k4v` drafts from the context where the
   answer repeats it: copied text went from 90 to 201 t/s and copied code from 78 to 184. Answers that repeat nothing
   get no drafts.
-- **UkisAI's fine-tune, at Lucebox's speed.** Swift-Qwen4-35B-A3B is Qwen4 35B-A3B trained to drop the thinking that
-  runs long without helping: UkisAI reports 54% fewer thinking tokens on Terminal-Bench 2.1 and higher scores on
-  agentic coding, coding and math, all at `xhigh`. Its Q4_K_XL has the tensor types of Unsloth's UD-Q4_K_XL, as
-  Lucebox's does. Against Lucebox's on v1.2.6, each from a fresh start, it read prompts at 2,554, 2,257 and 2,155 t/s
-  instead of 2,580, 2,268 and 2,170, answered at 93.9 t/s instead of 93.3 and ran two requests at once at 163 t/s
-  instead of 160. On four tool-calling tasks, three runs each, it solved 12 of 12 at `high` and at `xhigh`; at `xhigh`
-  it wrote five times the thinking of Lucebox's at `high` and took 35 s instead of 26. Against Qwen's BF16 on our agent
-  text its mean KL divergence is 0.049 (the same top token 89.5% of the time), Lucebox's 0.050 (89.1%).
-- **Lucebox's fine-tune: faster, and it thinks less.** LuceQwen4-35B-Fast is Qwen4 35B-A3B trained to shorten its
-  thinking (Lucebox reports half the output tokens at about the same scores), in the tensor types of Unsloth's
-  UD-Q4_K_XL. Against the UD-Q5_K_M, each from a fresh start on v1.2.5, it read prompts at 2,217, 2,025 and 2,014 t/s
-  (3.8k, 15k and 93k tokens) instead of 2,057, 1,940 and 1,943, answered at 90.1 t/s instead of 85.9, ran two requests
-  at once at 156 t/s instead of 143 and code edits at 379 t/s instead of 285: its smaller experts leave 62% of them in
-  VRAM instead of 57%. On four tool-calling tasks, three runs each, both solved 12 of 12; at effort `high` the
-  fine-tune wrote 62% less thinking and finished in 28 s instead of 35 s, at `low` in 27 s instead of 34 s. Against
-  Qwen's BF16 on our agent text its mean KL divergence is 0.050 (the same top token 89.1% of the time), between
-  UD-Q4_K_M and UD-IQ4_NL below, with the fine-tuning counted in. Its own MTP head loses here as Qwen's does: with
-  2-token drafts, two requests at once ran 24% slower.
+- **UkisAI's fine-tune.** Swift-Qwen4-35B-A3B is Qwen4 35B-A3B trained to drop the thinking that runs long without
+  helping: UkisAI reports 54% fewer thinking tokens on Terminal-Bench 2.1 and higher scores on agentic coding, coding
+  and math, all at `xhigh`. Its Q4_K_XL has the tensor types of Unsloth's UD-Q4_K_XL. On four tool-calling tasks,
+  three runs each, it solved 12 of 12 at `high` and at `xhigh`. Against Qwen's BF16 on our agent text its mean KL
+  divergence is 0.049 (the same top token 89.5% of the time), with the fine-tuning counted in.
 - **Of Qwen's own weights, UD-Q5_K_M is the closest to BF16.** Against the BF16 on our agent text (8 x 2,048 tokens), the mean KL
   divergence is 0.041 for UD-Q5_K_M, 0.044 for UD-Q4_K_M, 0.054 for UD-IQ4_NL, 0.066 for UD-IQ4_XS and 0.090 for
   ggml-org's Q4_K_M, the GGUF Qwen's announcement links (the same top token 90.6%, 90.2%, 89.0%, 87.9% and 86.4% of
@@ -166,7 +150,7 @@ the README's 52 s against LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weigh
   prompt started in 0.8 s instead of 6.0 s, with the right answers each time, also when the other slot kept its own
   conversation in the shared pool. Entries are small: 0.36 GB for 18k tokens with three checkpoints, saved in 0.3 s.
   Keep `--no-cache-idle-slots`: without it, every new request saves the idle slot to the SSD and clears it.
-- **Checked:** tool calls, a turn with a tool result, an image (Unsloth's projector works with both fine-tunes), and the
+- **Checked:** tool calls, a turn with a tool result, an image (Unsloth's projector works with the fine-tune), and the
   reasoning efforts `off`, `low` and `high` (the default; `xhigh` is the other level).
 - **Vision on the CPU.** `--no-mmproj-offload` keeps the projector in RAM, which leaves the VRAM to the experts and the
   context.
