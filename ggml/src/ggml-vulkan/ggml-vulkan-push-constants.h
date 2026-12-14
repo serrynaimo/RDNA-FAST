@@ -78,7 +78,7 @@ struct vk_mat_vec_id_push_constants {
     uint32_t nei0;
     uint32_t ne11;
     uint32_t expert_i1;
-    uint32_t nbi1;
+    uint32_t ids_row_offset;
 };
 
 struct vk_flash_attn_push_constants {
