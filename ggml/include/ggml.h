@@ -276,7 +276,8 @@ extern "C" {
         GGML_TYPE_Q5_0_ROCMFPX      = 109, // 5-bit signed linear + dual UE4M3 scales
         GGML_TYPE_Q7_0_ROCMFPX      = 110, // 7-bit signed linear + dual UE4M3 scales
         GGML_TYPE_Q2_0_ROCMFPX      = 111, // 2-bit S40 codebook + dual UE4M3 scales
-        GGML_TYPE_COUNT             = 112,
+        GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
+        GGML_TYPE_COUNT   = 144,
     };
 
     // [TAG_GGML_PREC]
@@ -355,6 +356,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q7_0_ROCMFPX              = 122,
         GGML_FTYPE_MOSTLY_Q7_0_ROCMFPX_AGENT        = 123,
         GGML_FTYPE_MOSTLY_Q2_0_ROCMFPX_AGENT        = 124,
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
     // available tensor operations:

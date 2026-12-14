@@ -7401,6 +7401,7 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    PTQ1_0  = 143
 
     # Stable ROCmFPX GGUF tensor type IDs (mirrors ggml_type in ggml.h).
     Q4_0_ROCMFP4      = 100
@@ -7472,6 +7473,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
+    MOSTLY_PTQ1_0        = 143  # except 1d tensors
 
     # Stable ROCmFPX GGUF file type IDs (mirrors llama_ftype in llama.h).
     MOSTLY_Q4_0_ROCMFP4          = 100
@@ -7705,6 +7707,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q5_0_ROCMFPX:      (32, 20 + 2),
     GGMLQuantizationType.Q7_0_ROCMFPX:      (32, 28 + 2),
     GGMLQuantizationType.Q2_0_ROCMFPX:      (32, 8 + 2),
+    GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
 }
 
 
