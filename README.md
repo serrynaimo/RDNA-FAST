@@ -105,7 +105,9 @@ scores higher on agentic coding and coding. Its Q4_K_XL keeps 67% of the
 experts in VRAM and ran the session above. On four tool-calling tasks it
 solved 12 of 12. Against Qwen's BF16 on our agent text its mean KL divergence
 is 0.049, the fine-tuning counted in; Unsloth's UD-Q5_K_M of Qwen's own weights
-scores 0.041 and UD-Q4_K_M 0.044.
+scores 0.041 and UD-Q4_K_M 0.044. We run its n-gram table in BF16, Qwen's own
+41 GB table in place of the file's IQ4_NL copy: answers are clearly better in
+daily use, and prompts stay within 4%.
 [Details](docs/models/qwen4-35b-a3b.md#what-we-learned)
 
 Decode, 450-token answers at temperature 1, the best of nine answers each:
@@ -128,7 +130,7 @@ RX 7900 XT and what we learned running it.
 
 | Model | Good for | Download | Context on 20 GB | Answers | |
 |---|---|---:|---:|---:|---|
-| **Swift Qwen4 35B-A3B** Q4_K_XL | Agent work and long documents: UkisAI's fine-tune of Qwen's 35B MoE, with vision and the fastest long prompts here; thinks about half as much; needs 32 GB of RAM | 36.2 GB | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
+| **Swift Qwen4 35B-A3B** Q4_K_XL | Agent work and long documents: UkisAI's fine-tune of Qwen's 35B MoE, with vision and the fastest long prompts here; thinks about half as much; needs 32 GB of RAM | 65.7 GB with the BF16 n-gram table | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 40-65 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 | **Swift 1.5 27B** IQ4_XS | A dense 27B for agent work, with vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |

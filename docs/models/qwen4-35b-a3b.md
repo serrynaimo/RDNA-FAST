@@ -3,32 +3,30 @@
 [Qwen's Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): a 35B mixture-of-experts model (256 experts, 8 used
 per token plus a shared one, about 3B active) with vision. 30 of its 40 layers are Gated DeltaNet, which keeps a
 fixed-size state instead of a cache; the other 10 use sparse attention, where an indexer picks the blocks of the
-context each token reads. A table of bigram and trigram embeddings (11.5 GB in the file below) feeds its second layer.
+context each token reads. A table of bigram and trigram embeddings (41 GB in BF16) feeds its second layer.
 The recipe runs [UkisAI's Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF), a fine-tune
 of it that thinks about half as much and, in UkisAI's benchmarks, scores higher on agentic coding and coding.
 
-**Needs:** a 20 GB card, 32 GB of RAM and the model on an NVMe SSD without NTFS compression. 128k tokens of context
+**Needs:** a 20 GB card, 32 GB of RAM and 66 GB on an NVMe SSD without NTFS compression. 128k tokens of context
 and two slots; more than half of the experts stay in VRAM, the CPU computes the rest from RAM
 ([expert handoff](../expert-handoff.md)).
 
 ## Files
 
-- UkisAI's Swift-Qwen4-35B-A3B Q4_K_XL, two parts, 36.2 GB:
+- UkisAI's Swift-Qwen4-35B-A3B Q4_K_XL,
   [part 1](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/blob/main/Q4_K_XL/Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf)
-  (24.7 GB, the model),
-  [part 2](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF/blob/main/Q4_K_XL/Swift-Qwen4-35B-A3B-Q4_K_XL-00002-of-00002.gguf)
-  (11.5 GB, the n-gram table; the same bytes as part 2 of Unsloth's UD-Q4_K_M). Keep both in one folder and pass the
-  first.
+  (24.7 GB, the model). Its part 2 holds the n-gram table in IQ4_NL; the recipe reads the BF16 table instead.
+- The n-gram table in BF16:
+  [part 3 of Unsloth's BF16](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf)
+  (41.0 GB, nothing but the table). Swift's table holds the same bytes as Qwen's, so this is Swift's table at full
+  precision. `--ple` loads it from any folder or drive.
 - Lucebox's LuceQwen4-35B-Fast UD-Q4_K_XL, another fine-tune that thinks less, the same size and speed
-  ([part 1](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/blob/main/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00001-of-00002.gguf),
-  [part 2](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/blob/main/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00002-of-00002.gguf)).
-- Qwen's own weights, the closest to BF16: Unsloth's UD-Q5_K_M, 42.4 GB
-  ([part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf),
-  [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf)),
-  or the smaller UD-Q4_K_M, 35.2 GB
-  ([part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf),
-  [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf)),
-  with the same command ([which file](#what-we-learned)).
+  ([part 1](https://huggingface.co/Lucebox/LuceQwen4-35B-Fast-GGUF/blob/main/UD-Q4_K_XL/LuceQwen4-35B-Fast-UD-Q4_K_XL-00001-of-00002.gguf)).
+- Qwen's own weights, the closest to BF16: Unsloth's UD-Q5_K_M, 27.0 GB
+  ([part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf)),
+  or the smaller UD-Q4_K_M, 23.7 GB
+  ([part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf)),
+  with the same command and the same BF16 table ([which file](#what-we-learned)).
 - [`mmproj-BF16.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-BF16.gguf) (0.9 GB) for
   vision.
 
@@ -38,7 +36,8 @@ and two slots; more than half of the experts stay in VRAM, the CPU computes the 
 set "PATH=C:\TheRock\rocm-10.2\bin;%PATH%"
 set LLAMA_MAX_QUEUED=3
 
-llama-server -m Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf --mmproj mmproj-BF16.gguf --no-mmproj-offload ^
+llama-server -m Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf --ple Qwen4-35B-A3B-BF16-00003-of-00003.gguf ^
+  --mmproj mmproj-BF16.gguf --no-mmproj-offload ^
   -dev ROCm0 -ngl 999 -fa on --jinja --load-mode mmap --gpu-keepalive-ms 2000 ^
   --expert-cache auto --vram-reserve-mib 2048 -ot per_layer_token_embd=CPU ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
@@ -51,6 +50,7 @@ llama-server -m Swift-Qwen4-35B-A3B-Q4_K_XL-00001-of-00002.gguf --mmproj mmproj-
   --alias qwen4-35b-a3b --host 0.0.0.0 --port 1234 --api-key-file api-keys.txt
 ```
 
+`--ple` puts the BF16 n-gram table in place of the model's own; part 2 is not read and need not be on the disk.
 The sampling is Qwen's recommendation for thinking mode, with `--min-p 0.05` instead of 0 as a guard against
 unlikely tokens at temperature 1. Requests that name no `reasoning_effort` think at `high`, the chat template's default.
 UkisAI trained and benchmarked Swift at `xhigh`; name it per request where the longer thinking pays. Not with
@@ -62,7 +62,9 @@ the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 ## Speed
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, v1.2.6 (build 14057), 14 December 2026: the command above
-without `--cache-disk`, greedy answers, the best of two fresh starts; the code-edit row is the README's bench.
+without `--cache-disk`, with Swift's IQ4_NL table, greedy answers, the best of two fresh starts; the code-edit row is
+the README's bench. The BF16 table reads prompts within 4% and answers within 2% of these
+([below](#what-we-learned)).
 
 | | |
 | --- | ---: |
@@ -105,7 +107,12 @@ the README's 52 s against LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weigh
   92.1 t/s.
   On a 3-bit quant whose experts all fit in VRAM, the handoff now reads them in place: answers 10% faster, 8k-token
   prompts 23% faster, with no expert uploads.
-- **The n-gram table stays on the SSD.** `-ot per_layer_token_embd=CPU` keeps the 11.5 GB table out of VRAM and RAM,
+- **The n-gram table in BF16.** Swift's file holds the table in IQ4_NL, 72 bytes a row; BF16 takes 256, both well
+  under the 4 KB page each read fetches, so a token reads as many pages either way. Run back to back on v1.2.6, the
+  BF16 table read prompts at 2,279, 2,187 and 2,112 t/s (3.8k, 15k and 93k tokens) against 2,271, 2,274 and 2,164,
+  and answered at 86.6 t/s against 88.4. In daily use its answers are clearly better; the KL divergence on our agent
+  text does not show it (0.049 against 0.047).
+- **The n-gram table stays on the SSD.** `-ot per_layer_token_embd=CPU` keeps the 41 GB table out of VRAM and RAM,
   and each token reads its rows from the file. Windows ran those reads one at a time on the file's handle, which
   capped prompts near 540 t/s; RDNA-FAST keeps 16 reads in flight per thread.
 - **Sparse attention on the matrix cores.** Qwen4 has 16 query heads on 2 KV heads. RDNA-FAST's sparse-attention
