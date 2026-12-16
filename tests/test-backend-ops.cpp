@@ -12884,6 +12884,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_conv_chain_fuse(n_head ? 512 : 2304, 768, 1, 4, n_head, 1, false, n_head == 0, true));
     }
+    test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32, {16776961, 1, 1, 1}));
 
     // the fused op chains of the Inkling 2 graph (upstream #33060, vanilla's graph form)
     for (int64_t n_tokens : { 1, 3, 32 }) {
@@ -13038,11 +13039,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {1025,  13, 1, 1}));   // large prime, grid-stride
         test_cases.emplace_back(new test_snake_fuse(type, { 128,  16, 1, 1}));   // power-of-two
         test_cases.emplace_back(new test_snake_fuse(type, { 256, 192, 1, 1}));   // BigVGAN-ish
+        test_cases.emplace_back(new test_snake_fuse(type, {   3, 65537, 1, 1}));
         // higher-rank shapes: matcher must reject fusion, fallback to naive chain
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
     }
+    test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32, {16776961, 1, 1, 1}));
 
     // loop controller chain y = c -/+ tanh(a)*b: decode, batched decode, prefill
     for (int64_t nt : { 1, 2, 3, 4, 8, 512 }) {
