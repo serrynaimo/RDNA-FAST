@@ -2697,7 +2697,7 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
         ggml_tensor * pre   = cgraph->nodes[j];
         const bool    gated = ggml_get_op_params_i32(pre, 1) != 0;
         if (pre->src[1] == dst && pre->type == GGML_TYPE_F32 && !gated && (pre->flags & GGML_TENSOR_FLAG_COMPUTE) &&
-            !ggml_cuda_tensors_overlap(x, pre) && !ggml_cuda_tensors_overlap(scale_in, pre) && !ggml_cuda_tensors_overlap(base, pre)) {
+            !ggml_cuda_inkling_overlap(x, pre) && !ggml_cuda_inkling_overlap(scale_in, pre) && !ggml_cuda_inkling_overlap(base, pre)) {
             ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, pre, dst);
             return j - i;
         }
