@@ -487,8 +487,7 @@ static __device__ __forceinline__ int ggml_cuda_any(int predicate, ggml_cuda_thr
     return __any_sync(mask, predicate);
 }
 
-[[noreturn]]
-static __device__ void no_device_code(
+static __device__ int no_device_code(
     const char * file_name, const int line, const char * function_name, const int arch, const char * arch_list) {
 
 #if defined(GGML_USE_HIP)
@@ -502,6 +501,8 @@ static __device__ void no_device_code(
     __trap();
 
     GGML_UNUSED(no_device_code); // suppress unused function warning
+
+    return 0;
 }
 
 #ifdef __CUDA_ARCH__
