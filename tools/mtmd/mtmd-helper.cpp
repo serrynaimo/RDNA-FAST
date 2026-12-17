@@ -511,6 +511,16 @@ static bool is_webp_file(const unsigned char * buf, size_t len) {
     return len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0;
 }
 
+// [TAG_IMAGE_REJECT] the signature of a format the image decoder reads (JPEG, PNG, GIF, BMP): when that decoder fails,
+// the file is broken (truncated upload), not a video - the video decoder would turn a cut JPEG into one grey frame
+static bool is_still_image_signature(const unsigned char * buf, size_t len) {
+    static const unsigned char png[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    return (len >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff) ||
+           (len >= 8 && memcmp(buf, png, 8) == 0) ||
+           (len >= 6 && (memcmp(buf, "GIF87a", 6) == 0 || memcmp(buf, "GIF89a", 6) == 0)) ||
+           (len >= 14 && buf[0] == 'B' && buf[1] == 'M');
+}
+
 static mtmd_bitmap * decode_still_image(const char * path, const unsigned char * buf, size_t len, bool placeholder,
                                         const mtmd_helper_video_init_params & params);
 static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * path, const unsigned char * buf, size_t len,
@@ -567,6 +577,11 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
         }
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
         return {result, nullptr};
+    }
+
+    if (is_still_image_signature(buf, len)) {
+        LOG_ERR("%s: failed to decode the image (broken or truncated file)\n", __func__);
+        return {nullptr, nullptr};
     }
 
     // last try: load as video
