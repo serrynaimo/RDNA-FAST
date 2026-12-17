@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 
 //
 // a realtime conversation, modeled after the OpenAI realtime API (GA)
@@ -1105,7 +1106,22 @@ bool server_realtime_slot::fail(const std::string & msg, enum error_type type) {
     return false;
 }
 
-void server_realtime_slot::send_result(std::string text, std::vector<float> audio, bool response_done) {
+std::string server_realtime_take_text(std::string & pending) {
+    const size_t n_ready = validate_utf8(pending);
+    if (n_ready == pending.size()) {
+        return std::exchange(pending, {});
+    }
+    std::string content = pending.substr(0, n_ready);
+    pending = pending.substr(n_ready);
+    return content;
+}
+
+void server_realtime_slot::send_result(std::vector<float> audio, bool response_done) {
+    // [RDNA-FAST] our realtime API sends text (vanilla #31978 common_chat_input not taken)
+    std::string text = server_realtime_take_text(pending);
+    if (text.empty() && audio.empty() && !response_done) {
+        return;
+    }
     auto res = std::make_unique<server_task_result_realtime>();
     res->id            = id_task;
     res->index         = index;
@@ -1181,6 +1197,7 @@ bool server_realtime_slot::response_start(const server_realtime_op & op) {
     n_predict = op.response.n_predict;
     n_decoded = 0;
     cancelled = false;
+    pending   = {};
 
     if (gen.valid()) {
         // the gen-audio pipeline continues the conversation and follows the model's text/audio switching
@@ -1241,8 +1258,7 @@ std::string server_realtime_slot::piece(llama_token tok) const {
 
 // one text token or audio frame of the response being generated
 bool server_realtime_slot::response_step() {
-    bool        stop = false;
-    std::string text;
+    bool stop = false;
     std::vector<float> audio;
 
     if (gen.valid()) {
@@ -1251,7 +1267,7 @@ bool server_realtime_slot::response_step() {
             return fail("response generation failed");
         }
         if (sampled != LLAMA_TOKEN_NULL && !stop) {
-            text = piece(sampled);
+            pending += piece(sampled);
         }
         if (h_next) {
             h_state.assign(h_next, h_next + llama_model_n_embd(model));
@@ -1259,7 +1275,7 @@ bool server_realtime_slot::response_step() {
     } else {
         stop = llama_vocab_is_eog(vocab, sampled);
         if (!stop) {
-            text = piece(sampled);
+            pending += piece(sampled);
             if (!decode(&sampled, nullptr, 1, true)) {
                 return false;
             }
@@ -1286,9 +1302,7 @@ bool server_realtime_slot::response_step() {
             audio.assign((const float *) data, (const float *) data + data_len / sizeof(float));
         }
     }
-    if (!text.empty() || !audio.empty()) {
-        send_result(std::move(text), std::move(audio));
-    }
+    send_result(std::move(audio));
     if (done) {
         if (gen.valid()) {
             // the pipeline decoded the response, the sequence ends where it stopped
@@ -1300,7 +1314,8 @@ bool server_realtime_slot::response_step() {
 }
 
 void server_realtime_slot::response_end() {
-    send_result({}, {}, true);
+    pending = {};
+    send_result({}, true);
     responding = false;
     cancelled  = false;
 }
@@ -1333,6 +1348,7 @@ bool server_realtime_slot::duplex_start() {
     n_past    = 0;
     n_decoded = 0;
     sampled   = LLAMA_TOKEN_NULL;
+    pending   = {};
     h_state.assign(llama_model_n_embd_inp(model), 0.0f);
     smpl.reset(common_sampler_init(model, sampling));
     responding = true;
@@ -1383,8 +1399,7 @@ bool server_realtime_slot::duplex_frame() {
     h_state.assign(fb, fb + h_state.size());
     n_decoded++;
 
-    // [RDNA-FAST] our realtime API sends text (vanilla #31978 common_chat_input not taken)
-    std::string content = piece(sampled);
+    pending += piece(sampled);
     std::vector<float> audio;
     int32_t sample_rate = 0;
     const char * data   = nullptr;
@@ -1392,9 +1407,7 @@ bool server_realtime_slot::duplex_frame() {
     if (gen.get_output(&sample_rate, &data, &data_len) == 0 && data_len > 0) {
         audio.assign((const float *) data, (const float *) data + data_len / sizeof(float));
     }
-    if (!content.empty() || !audio.empty()) {
-        send_result(std::move(content), std::move(audio));
-    }
+    send_result(std::move(audio));
     return true;
 }
 
