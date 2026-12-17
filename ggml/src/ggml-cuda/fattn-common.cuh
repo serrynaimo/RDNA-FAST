@@ -19,6 +19,12 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+// [TAG_FA_MASKED_ROW] A fully masked row ends with VKQ = 0 and rowsum = 0 (the KQ maxima start at -FLT_MAX/2, so every
+// exp is 0): write 0 like the CPU backend instead of 0/0 = NaN (upstream's fattn_normalize from #33063).
+static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
+    return value == 0.0f && rowsum == 0.0f ? 0.0f : value/rowsum;
+}
+
 // Indexed bias of FLASH_ATTN_EXT (upstream #33063 / #33178): src[6] bias [n_bins, n_head, n_q] F32, src[7] bias_idxs
 // [n_kv, n_q] I32, the queries of all streams flattened. The mma and the vec kernel apply it (fattn.cu routes nothing
 // else).
@@ -1507,7 +1513,7 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = fattn_normalize(dst_val, rowsum);
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1618,7 +1624,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
     }
 
     // Write back final result:
-    *dst = dst_val / rowsum;
+    *dst = fattn_normalize(dst_val, rowsum);
 }
 
 template<int D> // D == head size
@@ -1676,7 +1682,7 @@ static __global__ void flash_attn_combine_results(
         VKQ_denominator += KQ_max_scale * meta[l].y;
     }
 
-    dst[tid] = VKQ_numerator / VKQ_denominator;
+    dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
 #if defined(GGML_USE_HIP)
