@@ -1284,8 +1284,9 @@ static __global__ void flash_attn_tile(
             return;
         }
 
-        // [TAG_FA_MASKED_ROW] a fully masked row has VKQ = 0 and KQ_sum = 0: scale 0 writes 0, not NaN
-        const float scale = gridDim.y == 1 ? (KQ_sum[jc0] == 0.0f ? 0.0f : 1.0f/KQ_sum[jc0]) : 1.0f;
+        // [TAG_FA_MASKED_ROW] a fully masked row has VKQ = 0 and KQ_sum = 0: the FLT_MIN floor keeps 0 * scale = 0 (not
+        // 0 * inf = NaN) without a branch; a real row's sum is >= 1/8, so its scale is unchanged
+        const float scale = gridDim.y == 1 ? 1.0f/fmaxf(KQ_sum[jc0], FLT_MIN) : 1.0f;
 
         const int j_dst_unrolled = ((sequence*int(ne01.z) + col_Q_0 + j)*ne02 + head0 + c)*gridDim.y + blockIdx.y;
 
