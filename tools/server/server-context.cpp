@@ -2839,7 +2839,7 @@ private:
         // [TAG_KV_POOL] [TAG_REQUEST_PRIORITY] a low request that gives its room to a waiting xhigh one
         if (slot.has_next_token && slot.pool_yield) {
             slot.truncated      = true;
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
 
             SLT_WRN(slot, "stopped: an xhigh request needs its room in the shared KV pool, prompt.n_tokens() = %d, n_gen = %d\n",
@@ -2849,7 +2849,7 @@ private:
         // [TAG_KV_POOL] the same for the pool that the slots share
         if (slot.has_next_token && kv_pool_should_stop(slot)) {
             slot.truncated      = true;
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
 
             SLT_WRN(slot, "stopped: the running requests fill the shared KV pool of %d tokens, prompt.n_tokens() = %d, n_gen = %d\n",
