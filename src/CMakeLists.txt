@@ -42,6 +42,7 @@ set(LLAMA_CORE_SOURCES
     llama-vocab.cpp
     rocmfpx-draft-vocab.cpp
     rocmfpx-plugin.cpp
+    llama-vocab-regex.cpp
     unicode-data.cpp
     unicode.cpp
 )
