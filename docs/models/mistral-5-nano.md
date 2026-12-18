@@ -6,8 +6,8 @@ most relevant earlier tokens each, picked by a small indexer, so long prompts st
 through [expert handoff](../expert-handoff.md): the most used experts in VRAM, the next ones in RAM, the rest read
 from the SSD.
 
-**Needs:** a 20 GB card, 32 GB of RAM and the model on an NVMe SSD without NTFS compression. Close other programs:
-the experts take all the RAM there is.
+**Needs:** a 20 GB card, 32 GB of RAM and the model on an NVMe SSD without NTFS compression. 128k tokens of context
+and two slots. Close other programs: the experts take all the RAM there is.
 
 ## Files
 
@@ -28,7 +28,9 @@ llama-server -m NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS.gguf ^
   --jinja --chat-template-file models\templates\mistralai-NemoChonk.jinja ^
   -dev ROCm0 -ngl 999 -fa on --gpu-keepalive-ms 2000 ^
   --load-mode mmap --expert-cache auto --vram-reserve-mib 2048 ^
-  -c 65536 -np 1 -b 2048 -ub 2048 --cache-ram 0 ^
+  -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots -b 2048 -ub 2048 ^
+  --ctx-checkpoints 8 --checkpoint-min-step 2048 ^
+  --cache-ram 0 --cache-disk D:\llama-cache --cache-disk-limit 65536 --cache-disk-checkpoints 4 ^
   --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.005 ^
   --alias mistral-5-nano --host 0.0.0.0 --port 1234 --api-key-file api-keys.txt
 ```
@@ -40,8 +42,9 @@ the VRAM cache misses are copied into locked RAM first. Every expert-handoff fla
 
 ## Speed
 
-RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above, 18 December 2026 (v1.2.8, build 14152).
-One run of each request, without a profile and without the SSD cache, reasoning effort low unless noted.
+RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, 18 December 2026 (build 14152, the code of v1.2.8). One run of
+each request, reasoning effort low unless noted. The first six rows with one slot, 64k of context and no profile; the
+rest with the command above.
 
 | | |
 | --- | ---: |
@@ -51,6 +54,11 @@ One run of each request, without a profile and without the SSD cache, reasoning 
 | Answers after a 24k / 48k-token prompt | 49.6 / 54.7 t/s |
 | Reasoning at effort high (442 tokens) | 46.5 t/s |
 | Load, start to first request | 85 s |
+| 13k / 26k-token prompt, one per slot | 579 / 582 t/s |
+| Answers continuing a conversation, the other slot holding its own | 49.7-58.6 t/s |
+| Two answers at once | 35.8 t/s each, 57 together |
+| A 17k-token conversation back from the SSD | 4 s instead of 33 s |
+| The same after a server restart | 2.8 s |
 
 ## What we learned
 
@@ -61,7 +69,11 @@ One run of each request, without a profile and without the SSD cache, reasoning 
   from there, the requests after it 65-80%, without a profile.
 - **RAM is the limit.** The RAM copy held 7,327 of the 9,670 experts the VRAM cache misses (16.7 of 22.1 GiB); the
   rest come from the SSD. With 40 GB of RAM or more, all of them fit.
-- **One slot, 64k.** A token of context costs 8 KB of cache (eight attention layers with one KV head each), so more
-  context is cheap; 64k is what we tested.
+- **Two slots and the SSD cache work as for Qwen4.** Each conversation keeps its own state while the other slot
+  works, two requests run side by side, and a conversation that comes back after another took its slot is restored
+  from the SSD with the right answers, also after a restart. A new chat that shares a long system prompt with an
+  earlier one resumes from that entry's last checkpoint before the shared part ends (here 7.8k of 9.8k tokens).
+- **Context is cheap.** A token costs 8 KB of cache (eight attention layers with one KV head each); 128k is what we
+  tested.
 - **Not tested yet:** the MTP draft head (this GGUF has none), vision (the model reads images; needs an `mmproj`) and
   the lossless MXFP4 weights (53.4 GB).
