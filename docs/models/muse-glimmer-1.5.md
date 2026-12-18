@@ -57,6 +57,40 @@ command above. One run of each request, reasoning effort low.
 | An 8k-token conversation back from the SSD after a restart | 3.0 s instead of 8.0 s |
 | Load, start to first request | 10-22 s |
 
+## 24 GB cards and up: the DFlash-2 drafter
+
+Meta's [DFlash-2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant) guesses up to 15 tokens at
+a time from Glimmer's own hidden states, and Glimmer checks them in one pass. It pays on code and most on edits that
+copy text; on prose it does little. It needs about 2.2 GB more VRAM than a 20 GB card has left at 192k of context, so
+it is for 24 GB cards and up (RX 7900 XTX, Radeon PRO W7800, Radeon AI PRO R9700): about 20 GB with the command below.
+
+- [`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)
+  (1.9 GB), five layers trained for 4-bit weights like the model; it uses Glimmer's own output layer.
+
+In the command above, replace `--spec-type ngram-map-k4v --spec-draft-n-max 4` with:
+
+```
+  -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngld 999 ^
+  --spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-n-ubatch 256 ^
+```
+
+`--spec-draft-n-ubatch 256` keeps the drafter's working memory small.
+
+Measured on the RX 7900 XT at a context that fits there with the drafter (one slot, `-c 32768`, `-ub 512`), same day
+and build, one run of each request, reasoning effort low, 17.3 GB of VRAM. Without the drafter = n-gram drafting, as
+in the command above. Not measured on a 24 GB card yet.
+
+| | Without the drafter | With the drafter |
+| --- | ---: | ---: |
+| Code, 1,800 tokens | 38.7 t/s | 110-134 t/s |
+| An edit that copies most of its prompt | 38.0 t/s | 238 t/s |
+| A short answer after a 5.6k-token prompt | 38.6 t/s | 46.5 t/s |
+| Prose, 900 tokens | 38.9 t/s | 37-68 t/s |
+| 2k-6k-token prompts | 898-936 t/s | 810-851 t/s |
+
+Glimmer accepted 32-41% of the drafted tokens in code, 80% in the edit and 6-19% in prose. N-gram drafting on top of
+the drafter (`--spec-type draft-dflash,ngram-map-k4v`) changed little: the edit 250 t/s, the rest within the spread.
+
 ## What we learned
 
 - **Meta's own 4-bit file is the one to use.** At 15.7 GB it is the trained model itself, not a rounding of it, and it
@@ -70,5 +104,5 @@ command above. One run of each request, reasoning effort low.
   format does not mark where the reasoning ends.
 - **Two slots, vision and the SSD cache work as for Qwen4.** Images on one slot while the other holds a long text
   conversation, both at once, colours read in the right order; conversations come back from the SSD after a restart.
-- **Not tested yet:** Meta's DFlash-2 drafter (1.9 GB more, which does not fit next to 192k of context), video input
-  (needs `ffmpeg` on the PATH), and Meta's hybrid KV cache with 4-bit global layers (llama.cpp #35154, open).
+- **Not tested yet:** the drafter on a 24 GB card, video input (needs `ffmpeg` on the PATH), and Meta's hybrid KV
+  cache with 4-bit global layers (llama.cpp #35154, open).
