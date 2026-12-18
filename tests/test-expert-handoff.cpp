@@ -158,7 +158,10 @@ static ggml_tensor * moe_graph(ggml_context * ctx, const test_case & c, const mo
         case GGML_EXPERT_HANDOFF_ACT_UP_SILU:     h = ggml_silu(ctx, u); break;
         case GGML_EXPERT_HANDOFF_ACT_UP_GELU:     h = ggml_gelu(ctx, u); break;
         case GGML_EXPERT_HANDOFF_ACT_UP_RELU:     h = ggml_relu(ctx, u); break;
-        case GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR: h = ggml_sqr(ctx, ggml_relu(ctx, u)); break;
+        case GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR: {
+            ggml_tensor * ub = c.limit > 0.0f ? ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f/c.limit)), c.limit) : u;
+            h = ggml_sqr(ctx, ggml_relu(ctx, ub));
+        } break;
     }
     ggml_tensor * d = biased(scaled(ggml_mul_mat_id(ctx, m.down, h, mm_ids), m.down_s), m.down_b); // [n_embd, n_used, n_tokens]
     if (!c.weight_before) {
@@ -1399,6 +1402,14 @@ int main(int argc, char ** argv) {
     }
     add({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 128, 16, 4, 2, 6, false, GGML_EXPERT_HANDOFF_ACT_RELU,        false });
     add({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 128, 16, 4, 2, 6, false, GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR, false }); // Nemotron-H
+    {   // NemoChonk: relu clamp (limit*tanh(u/limit)) before the square, a limit inside the test's value range
+        test_case * c = add({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 128, 16, 4, 2, 6, false, GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR, false });
+        c->limit = 0.15f;
+    }
+    {   // the same with the IQ3_XXS experts of the Xylolabs NemoChonk GGUF (generic dot, not a fast type)
+        test_case * c = add({ GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, 256, 256, 16, 4, 3, 6, false, GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR, false });
+        c->limit = 0.15f;
+    }
     add({ GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, 256, 128, 16, 4, 2, 6, false, GGML_EXPERT_HANDOFF_ACT_UP_SILU,     false });
     {   // llama4: the routing weights scale the input
         test_case * c = add({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 256, 128, 16, 2, 3, 6, false, SILU, false });

@@ -2576,7 +2576,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 form.act = gated ? GGML_EXPERT_HANDOFF_ACT_RELU : GGML_EXPERT_HANDOFF_ACT_UP_RELU;
                 break;
             case LLM_FFN_RELU_SQR:
-                form.act = gated ? -1 : GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR;
+                // NemoChonk bounds the up projection first, as build_relu_clamp does (0 = no bound)
+                form.act   = gated ? -1 : GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR;
+                form.limit = hparams.relu_clamp;
                 break;
             case LLM_FFN_SWIGLU_OAI_MOE:
                 form.act   = GGML_EXPERT_HANDOFF_ACT_SWIGLU_OAI;

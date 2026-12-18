@@ -186,7 +186,7 @@ extern "C" {
         const float * down_bias;
         enum ggml_expert_handoff_act act;
         float   alpha;         // SWIGLU_OAI
-        float   limit;         // SWIGLU_OAI, SILU_CLAMP, SILU_LIMIT
+        float   limit;         // SWIGLU_OAI, SILU_CLAMP, SILU_LIMIT; UP_RELU_SQR: limit*tanh(u/limit) first if > 0
         float   beta;          // SITU
         float   lb;            // SITU
         bool    weight_before; // the routing weight scales the input (llama4) instead of the output

@@ -1169,7 +1169,11 @@ struct ggml_expert_handoff_host {
                 case GGML_EXPERT_HANDOFF_ACT_UP_SILU:     return silu(u);
                 case GGML_EXPERT_HANDOFF_ACT_UP_GELU:     return gelu(u);
                 case GGML_EXPERT_HANDOFF_ACT_UP_RELU:     return std::max(u, 0.0f);
-                case GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR: { const float r = std::max(u, 0.0f); return r*r; }
+                case GGML_EXPERT_HANDOFF_ACT_UP_RELU_SQR: {
+                    const float x = l.limit > 0.0f ? l.limit*tanhf(u/l.limit) : u;
+                    const float r = std::max(x, 0.0f);
+                    return r*r;
+                }
                 default: return 0.0f;
             }
         }
