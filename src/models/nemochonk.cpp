@@ -186,11 +186,11 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_nemochonk::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
-llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
-    llm_build_delta_net_base(params) {
+llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_params & params) :
+    llm_build_delta_net_base(params), model(model) {
     const bool draft = params.gtype == LLM_GRAPH_TYPE_DECODER_MTP;
     if (draft ? !hparams.n_layer_nextn || !model.layers[n_layer].nextn.eh_proj : !model.output_norm) {
         throw std::runtime_error("missing NemoChonk weights for the requested context");
@@ -244,9 +244,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                 cur = build_moe(cur, shortcut, il);
             } else {
                 cur = build_ffn(cur,
-                        l.ffn_up,   nullptr,
-                        nullptr,    nullptr,
-                        l.ffn_down, nullptr,
+                        l.ffn_up,   nullptr, nullptr,
+                        nullptr,    nullptr, nullptr,
+                        l.ffn_down, nullptr, nullptr,
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             }
@@ -310,9 +310,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             il, logits);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
     auto * shared = build_ffn(x,
-            l.ffn_up_shexp,   nullptr,
-            nullptr,          nullptr,
-            l.ffn_down_shexp, nullptr,
+            l.ffn_up_shexp,   nullptr, nullptr,
+            nullptr,          nullptr, nullptr,
+            l.ffn_down_shexp, nullptr, nullptr,
             nullptr,
             LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
