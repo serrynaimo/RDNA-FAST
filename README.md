@@ -33,7 +33,8 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
   UkisAI's fine-tune of Qwen4, for agents and long documents, with vision and
   128k tokens of context on a 20 GB card;
   Swift 1.5 Flash-Next, a 125B MoE, for the most knowledge; Mistral 5 Nano, a
-  95B MoE with fast long prompts; Inkling 2 Mini and Swift 1.5 27B too.
+  95B MoE with fast long prompts; Muse Glimmer 1.5, Meta's dense 30B for agents
+  and coding, with vision; Inkling 2 Mini and Swift 1.5 27B too.
   [Models](#quick-start)
 
 - **MoE models bigger than the card.** Expert handoff keeps the experts in
@@ -134,6 +135,7 @@ RX 7900 XT and what we learned running it.
 | **Swift Qwen4 35B-A3B** Q4_K_XL | Agent work and long documents: UkisAI's fine-tune of Qwen's 35B MoE, with vision and the fastest long prompts here; thinks about half as much; needs 32 GB of RAM | 65.7 GB with the BF16 n-gram table | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 40-65 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Mistral 5 Nano** IQ3_XXS | Mistral's 95B MoE preview, bigger than the card: sparse attention keeps long prompts near 600 t/s; needs 32 GB of RAM | 40.6 GB | 128k | 45-55 t/s | [Recipe](docs/models/mistral-5-nano.md) |
+| **Muse Glimmer 1.5** Q4_K | Meta's dense 30B for agents and coding, with vision: trained for 4-bit weights, and long prompts stay above 1,000 t/s | 17.4 GB with the projector | 192k | ~38 t/s | [Recipe](docs/models/muse-glimmer-1.5.md) |
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 | **Swift 1.5 27B** IQ4_XS | A dense 27B for agent work, with vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
 
