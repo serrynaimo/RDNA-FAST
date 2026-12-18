@@ -1727,8 +1727,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             candidate_driver = candidate_vocabulary->claim_driver();
             SPC_INF("ROCmFPX native draft vocabulary: %d rows; target verification uses the full vocabulary\n", candidate_vocabulary->size());
         }
-        n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
-        GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
+        n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+        GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
