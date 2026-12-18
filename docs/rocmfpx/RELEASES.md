@@ -19,6 +19,9 @@ Release gate:
 6. Build and smoke-test the OCI image, generate checksums plus provenance/SBOM
    attestations, and attach exact build metadata.
 7. Verify `LICENSE`, `NOTICE`, source archive ancestry, and third-party notices.
+8. Every model recipe in `docs/models/` names the earliest release its command
+   runs on (`**Needs:** RDNA-FAST vX.Y.Z or later`). When a release adds what a
+   recipe's model or settings need, raise that recipe's version to it.
 
 RDNA-FAST's hardware runs are on one RX 7900 XT (`gfx1100`). Every other target
 in the release archives is compiled by CI but not run on a card here.

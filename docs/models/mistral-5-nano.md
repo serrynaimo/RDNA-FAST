@@ -6,8 +6,9 @@ most relevant earlier tokens each, picked by a small indexer, so long prompts st
 through [expert handoff](../expert-handoff.md): the most used experts in VRAM, the next ones in RAM, the rest read
 from the SSD.
 
-**Needs:** a 20 GB card, 32 GB of RAM and the model on an NVMe SSD without NTFS compression. 128k tokens of context
-and two slots. Close other programs: the experts take all the RAM there is.
+**Needs:** RDNA-FAST [v1.2.8](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.8) or later, a 20 GB card, 32 GB
+of RAM and the model on an NVMe SSD without NTFS compression. 128k tokens of context and two slots. Close other
+programs: the experts take all the RAM there is.
 
 ## Files
 

@@ -4,8 +4,8 @@
 and coding, with vision. Three of every four layers look back only 2,048 tokens, so long prompts stay fast and a long
 context takes little memory. Meta trained it for 4-bit weights and publishes those weights as a GGUF.
 
-**Needs:** a 20 GB card and RDNA-FAST v1.2.9 or later (the 1.5 vision projector). The whole model and 192k tokens of
-context stay in VRAM, 17.7 GB in all.
+**Needs:** RDNA-FAST [v1.2.9](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.9) or later (the 1.5 vision
+projector) and a 20 GB card. The whole model and 192k tokens of context stay in VRAM, 17.7 GB in all.
 
 ## Files
 

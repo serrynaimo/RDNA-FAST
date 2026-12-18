@@ -5,8 +5,9 @@ about 6B active) with an MTP draft head. Far more knowledge than the 27B for ans
 through [expert handoff](../expert-handoff.md): the most used experts in VRAM, the next ones in RAM, the rest read
 from the SSD.
 
-**Needs:** a 20 GB card, 32 GB of RAM (40 GB or more is faster) and the model on an NVMe SSD without NTFS
-compression. Prompts and answers run at about half the 27B's speed.
+**Needs:** RDNA-FAST [v1.2.8](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.8) or later, a 20 GB card, 32 GB
+of RAM (40 GB or more is faster) and the model on an NVMe SSD without NTFS compression. Prompts and answers run at about
+half the 27B's speed.
 
 ## Files
 

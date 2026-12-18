@@ -5,7 +5,8 @@ model (128 experts, 8 used per token) with vision. Its middle layers (6 to 18 of
 thinks with 48 layers' worth of compute from the weights of 24. Most of its attention looks at the last 1,024 tokens,
 so a long context costs little memory.
 
-**Needs:** a 20 GB card. The whole model and 128k tokens of context stay in VRAM.
+**Needs:** RDNA-FAST [v1.2.8](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.8) or later and a 20 GB card.
+The whole model and 128k tokens of context stay in VRAM.
 
 ## Files
 

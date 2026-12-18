@@ -7,9 +7,9 @@ context each token reads. A table of bigram and trigram embeddings (41 GB in BF1
 The recipe runs [UkisAI's Swift-Qwen4-35B-A3B](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GGUF), a fine-tune
 of it that thinks about half as much and, in UkisAI's benchmarks, scores higher on agentic coding and coding.
 
-**Needs:** a 20 GB card, 32 GB of RAM and 66 GB on an NVMe SSD without NTFS compression. 128k tokens of context
-and two slots; more than half of the experts stay in VRAM, the CPU computes the rest from RAM
-([expert handoff](../expert-handoff.md)).
+**Needs:** RDNA-FAST [v1.2.8](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.8) or later, a 20 GB card, 32 GB
+of RAM and 66 GB on an NVMe SSD without NTFS compression. 128k tokens of context and two slots; more than half of the
+experts stay in VRAM, the CPU computes the rest from RAM ([expert handoff](../expert-handoff.md)).
 
 ## Files
 

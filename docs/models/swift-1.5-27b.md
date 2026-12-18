@@ -4,8 +4,8 @@
 model with its own multi-token-prediction (MTP) head and vision. Our default for agent work: the fastest model here,
 tested the longest, with the most reliable tool calls.
 
-**Needs:** a 20 GB card (RX 7900 XT, RX 7900 XTX, Radeon PRO W7800 and up). The whole model and 96k tokens of context
-stay in VRAM.
+**Needs:** RDNA-FAST [v1.2.8](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.8) or later and a 20 GB card (RX
+7900 XT, RX 7900 XTX, Radeon PRO W7800 and up). The whole model and 96k tokens of context stay in VRAM.
 
 ## Files
 
