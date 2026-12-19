@@ -5,7 +5,7 @@ and coding, with vision. Three of every four layers look back only 2,048 tokens,
 context takes little memory. Meta trained it for 4-bit weights and publishes those weights as a GGUF.
 
 **Needs:** RDNA-FAST [v1.2.9](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.9) or later (the 1.5 vision
-projector) and a 20 GB card. The model, Meta's drafter and 128k tokens of context stay in VRAM, 17.7 GB in all.
+projector) and a 20 GB card. The model, Meta's drafter and 128k tokens of context stay in VRAM, 18.0 GB in all.
 
 ## Files
 
@@ -32,7 +32,7 @@ llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf ^
   -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngld 999 ^
   -dev ROCm0 -ngl 999 -fa on --jinja --load-mode mmap --gpu-keepalive-ms 2000 ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
-  -ctk q4_0 -ctv q4_0 -b 2048 -ub 512 ^
+  -ctk q4_0 -ctv q4_0 -b 2048 -ub 1024 ^
   --spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-n-ubatch 256 ^
   --ctx-checkpoints 8 --checkpoint-min-step 2048 ^
   --cache-ram 0 --cache-disk D:\llama-cache --cache-disk-limit 65536 --cache-disk-checkpoints 4 ^
@@ -47,9 +47,9 @@ projector runs on the CPU, which leaves the VRAM for the context. Every flag is 
 
 The drafter guesses up to 15 tokens at a time from Glimmer's own hidden states, and Glimmer checks them in one pass. It
 pays on code and tool calls, and most on edits that copy text; on prose it does little. To make room for it on a 20 GB
-card, the command keeps 128k of context with 4-bit KV and processes prompts 512 tokens at a time (`-ub 512`), and
-`--spec-draft-n-ubatch 256` keeps the drafter's own working memory small. Prompts lose about a quarter of their speed
-for it.
+card, the command keeps 128k of context with 4-bit KV and processes prompts 1,024 tokens at a time (`-ub 1024`),
+and `--spec-draft-n-ubatch 256` keeps the drafter's own working memory small. Prompts lose about a sixth of their
+speed for it.
 
 ## Speed
 
@@ -64,7 +64,7 @@ each request, reasoning effort low.
 | Short answers with a tool call | 104-147 t/s | 38.7-38.8 t/s |
 | Other short answers, 40-250 tokens | 36-116 t/s | 38.6-38.9 t/s |
 | A short answer after a 6k-token prompt | 81.8 t/s | 36.8 t/s |
-| 6k-token prompt | 828 t/s | 1,120 t/s |
+| 6k-token prompt | 930 t/s | 1,120 t/s |
 | A small image, sent to answered | 4.5-4.7 s | 6.2-6.4 s |
 | Load, start to first request | about 23 s | 10-22 s |
 
@@ -73,7 +73,7 @@ Without the drafter = n-gram drafting (`--spec-type ngram-map-k4v --spec-draft-n
 
 \* Measured with the drafter at `-c 32768`, one slot and q8_0 KV.
 
-An 80k and a 20k-token prompt sent together ran at 684 and 664 t/s, both done in 140 s, and the VRAM stayed at 17.7 GB.
+With an 80k and a 20k-token conversation in the context at once, the VRAM stayed at 18.0 GB.
 
 ## 24 GB cards and up
 
