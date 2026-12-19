@@ -75,6 +75,9 @@ Without the drafter = n-gram drafting (`--spec-type ngram-map-k4v --spec-draft-n
 
 With an 80k and a 20k-token conversation in the context at once, the VRAM stayed at 18.0 GB.
 
+Against LM Studio on the same file and settings, the two-agent session of the README's [Speed](../../README.md#speed)
+section takes 95 s against 136 s, and a code edit runs at 259.5 t/s against 37.1.
+
 ## 24 GB cards and up
 
 With 24 GB (RX 7900 XTX, Radeon PRO W7800, Radeon AI PRO R9700) the drafter fits beside 192k of context and full-speed
@@ -103,5 +106,9 @@ That needs about 20 GB. Not measured on a 24 GB card yet.
 - **Two slots, vision and the SSD cache work as for Qwen4.** Images on one slot while the other holds a long text
   conversation, both at once, colours read in the right order, with and without the drafter; conversations come back
   from the SSD after a restart.
+- **LM Studio needs one change to the chat template.** Its template parser (runtime 2.89.0) stops at Meta's
+  `is not sameas false`, so every chat request fails. Written as `is not false` and `is false` (three tests, all in
+  the tool part), set as the model's prompt template in LM Studio, the template renders the same prompts as this
+  server. LM Studio's DFlash setting loaded the drafter but never drafted.
 - **Not tested yet:** the drafter on a 24 GB card, video input (needs `ffmpeg` on the PATH), and Meta's hybrid KV
   cache with 4-bit global layers (llama.cpp #35154, open).

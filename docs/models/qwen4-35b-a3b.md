@@ -61,7 +61,7 @@ the VRAM cache misses into locked RAM. Every expert-handoff flag is in
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, v1.2.6 (build 14057), 14 December 2026: the command above
 without `--cache-disk`, with Swift's IQ4_NL table, greedy answers, the best of two fresh starts; the code-edit row is
-the README's bench. The BF16 table reads prompts within 4% and answers within 2% of these
+the status page's Run bench. The BF16 table reads prompts within 4% and answers within 2% of these
 ([below](#what-we-learned)).
 
 | | |
@@ -76,8 +76,32 @@ the README's bench. The BF16 table reads prompts within 4% and answers within 2%
 | VRAM | 18.6 GB, plus 2.0 GB of pinned buffers in shared memory; nothing spilled |
 
 Without the SSD cache, the two-agent session of the README's [Speed](../../README.md#speed) section takes 49 s, with
-prompts at 2,118-2,202 t/s and answers at 90-92 t/s. With the SSD cache on, it takes the README's 52 s against
-LM Studio's 114 s (Unsloth's UD-Q4_K_M of Qwen's weights).
+prompts at 2,118-2,202 t/s and answers at 90-92 t/s. With the SSD cache on, it takes 52 s against
+LM Studio's 114 s.
+
+### Against LM Studio
+
+![Swift Qwen4 35B-A3B against LM Studio (llama.cpp) on an RX 7900 XT](../../media/speed-vs-lmstudio-qwen4.svg)
+
+| | LM Studio | this runtime |
+|---|---:|---:|
+| **the session, wall-clock** | **114 s** | **52 s** |
+| prefill t/s, cold 4k prompt | 924 | 2,026 |
+| prefill t/s, 4.3k new tokens at 17k depth | 902 | 2,120 |
+| prefill t/s, 4.0k new tokens at 41k depth | 768 | 2,156 |
+| decode t/s at 4k depth | 43.5 | 91.3 |
+| decode t/s at 17k depth | 42.5 | 90.6 |
+| decode t/s at 41k depth | 40.7 | 91.7 |
+| decode t/s, code edit that copies the prompt | no option | 354 |
+
+<sub>5 and 14 December 2026. Both run Qwen4 35B-A3B at `-c 131072` with flash attention, a q4_0 KV cache and two
+sessions, the best of two runs for each value; this runtime the command above on v1.2.6 with Swift's Q4_K_XL (36.2 GB,
+in the tensor types of Unsloth's UD-Q4_K_XL), LM Studio on Unsloth's UD-Q4_K_M of Qwen's weights (35.2 GB). Every
+request of the session writes its full token count, so Swift's shorter thinking does not shorten it. LM Studio is its
+ROCm llama.cpp runtime 2.86.0 with batch 2048 / 1024 and 30% of the expert layers on the CPU, its fastest setting on
+this machine: with fewer the model spills out of VRAM, its MoE expert cache fits in RAM only beside more expert layers
+on the CPU, which answer slower, and MTP drafting does not fit in the 32 GB of RAM. The edit row is n-gram drafting,
+the best of three edits; LM Studio's settings offer no n-gram drafting.</sub>
 
 ## What we learned
 
