@@ -632,6 +632,8 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
+    // [TAG_DFLASH_PREFILL_WINDOW] n_swa when every layer attends to a standard sliding window, else 0
+    LLAMA_API int32_t llama_model_n_swa_all    (const struct llama_model * model);
 
     // Get the model's RoPE frequency scaling factor
     LLAMA_API float llama_model_rope_freq_scale_train(const struct llama_model * model);
@@ -1219,6 +1221,12 @@ extern "C" {
 
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+
+    // [TAG_DFLASH_PREFILL_WINDOW] Copy the layer input embeddings of seq_id only at positions >= pos_tail or inside one
+    // of the n_wins inclusive windows [wins[2*i], wins[2*i + 1]]; pos_tail < 0: every row (the default). The rows not
+    // copied keep stale data: the caller must not read them.
+    LLAMA_API void llama_set_embeddings_layer_inp_rows(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos_tail,
+                                                       const llama_pos * wins, int32_t n_wins);
 
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);

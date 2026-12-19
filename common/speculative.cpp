@@ -213,6 +213,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // [TAG_DFLASH_PREFILL_WINDOW] (optional) see common_speculative_set_prompt_states
+    virtual void set_prompt_states(llama_seq_id /*seq_id*/, llama_pos /*pos_end*/, const std::vector<llama_pos> & /*pos_saved*/) {}
+
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
@@ -1011,6 +1014,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<float>     ctx_embd;
     std::vector<llama_pos> ctx_pos;
 
+    // [TAG_DFLASH_PREFILL_WINDOW] a draft whose every layer looks back `window` positions (0: not all do) needs a prompt
+    // row only within `window` of the prompt's end (every row from keep_tail on) or of a state the server may save
+    // (keep_wins: inclusive [lo, hi] pairs below keep_tail)
+    int32_t                             window = 0;
+    std::vector<llama_pos>              keep_tail;
+    std::vector<std::vector<llama_pos>> keep_wins;
+
     bool    is_dflash2     = false;
     bool    is_mrope       = false;
     int32_t selector_top_k = 0;
@@ -1105,6 +1115,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             block_state.reserve((size_t) n_seq * block_size * (size_t) n_embd_dec);
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
+        window        = is_lilicorr || has_markov_context ? 0 : llama_model_n_swa_all(model_dft);
+        keep_tail.assign(n_seq, -1);
+        keep_wins.assign(n_seq, {});
 
         if (is_dspark && this->params.p_min > 0.0f) {
             char buf[16] = {};
@@ -1123,6 +1136,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 has_markov_context ? "true" : "false");
         if (is_dspine) {
             LOG_INF("%s: - DSpine code bridge, refinement top-k=%d\n", __func__, selector_top_k);
+        }
+        if (window > 0) {
+            LOG_INF("%s: - every draft layer looks back %d positions: prompt rows further from a draft point are not injected\n",
+                    __func__, window);
         }
 
         // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
@@ -1213,6 +1230,41 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
+    void set_prompt_states(llama_seq_id seq_id, llama_pos pos_end, const std::vector<llama_pos> & pos_saved) override {
+        if (window <= 0 || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        llama_pos              tail = -1;
+        std::vector<llama_pos> wins;
+        if (pos_end >= 0) {
+            tail = std::max<llama_pos>(0, pos_end - window);
+            for (const llama_pos p : pos_saved) {
+                if (p >= 0 && p < tail) {
+                    wins.push_back(std::max<llama_pos>(0, p - window));
+                    wins.push_back(p);
+                }
+            }
+        }
+        if (tail != keep_tail[seq_id] || wins != keep_wins[seq_id]) {
+            keep_tail[seq_id] = tail;
+            keep_wins[seq_id] = wins;
+            llama_set_embeddings_layer_inp_rows(params.ctx_tgt, seq_id, tail, wins.data(), (int32_t) wins.size() / 2);
+        }
+    }
+
+    bool row_wanted(llama_seq_id seq_id, llama_pos p) const {
+        if (keep_tail[seq_id] < 0 || p >= keep_tail[seq_id]) {
+            return true;
+        }
+        const auto & w = keep_wins[seq_id];
+        for (size_t i = 0; i + 1 < w.size(); i += 2) {
+            if (p >= w[i] && p <= w[i + 1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -1262,8 +1314,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
-            for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
-                const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+            // [TAG_DFLASH_PREFILL_WINDOW] runs of at most n_ubatch rows a draft can see; the others are skipped (the
+            // target context did not copy them either)
+            for (int32_t offset = 0, n_chunk = 0; offset < n_rows; offset += n_chunk) {
+                n_chunk = 0;
+                while (offset + n_chunk < n_rows && n_chunk < n_ubatch &&
+                       row_wanted(seq_id, batch_in.tokens[i_batch_beg[seq_id] + offset + n_chunk].pos[0])) {
+                    n_chunk++;
+                }
+                if (n_chunk == 0) {
+                    n_chunk = 1;
+                    continue;
+                }
+
+                // a run after skipped rows starts the draft cache of the sequence over: a batch must continue the
+                // positions in the cache, and no draft from this run on sees a row before the gap
+                if (window > 0) {
+                    auto * mem_dft = llama_get_memory(ctx_dft);
+                    const llama_pos p_run = batch_in.tokens[i_batch_beg[seq_id] + offset].pos[0];
+                    const llama_pos p_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+                    if (p_max >= 0 && p_max + 1 != p_run) {
+                        llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+                    }
+                }
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
@@ -3660,6 +3733,17 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
+    }
+}
+
+void common_speculative_set_prompt_states(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end,
+                                          const std::vector<llama_pos> & pos_saved) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->set_prompt_states(seq_id, pos_end, pos_saved);
     }
 }
 

@@ -122,6 +122,7 @@ struct llama_context {
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp_rows(llama_seq_id seq_id, llama_pos pos_tail, const llama_pos * wins, int32_t n_wins);
 
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
@@ -252,7 +253,7 @@ private:
 
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+    bool extract_layer_inputs(const llm_graph_result * res, const llama_ubatch & ubatch, size_t token_offset, size_t n_tokens);
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
@@ -366,6 +367,25 @@ private:
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
+
+    // [TAG_DFLASH_PREFILL_WINDOW] per seq: the layer input rows to copy (pos_tail < 0: every row)
+    struct layer_inp_rows {
+        llama_pos              pos_tail = -1;
+        std::vector<llama_pos> wins;  // inclusive [lo, hi] pairs below pos_tail
+
+        bool wanted(llama_pos p) const {
+            if (pos_tail < 0 || p >= pos_tail) {
+                return true;
+            }
+            for (size_t i = 0; i + 1 < wins.size(); i += 2) {
+                if (p >= wins[i] && p <= wins[i + 1]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+    std::vector<layer_inp_rows> embd_layer_inp_rows;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {

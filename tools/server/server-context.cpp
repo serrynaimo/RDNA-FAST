@@ -4567,6 +4567,7 @@ private:
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+                common_speculative_set_prompt_states(slot.spec, slot.id, -1, {}); // [TAG_DFLASH_PREFILL_WINDOW] positions moved
 
                 // add generated tokens to cache
                 // ref: https://github.com/ggml-org/llama.cpp/pull/16818#discussion_r2473269481
@@ -5338,6 +5339,28 @@ private:
                     const auto is_prefix_point = [&](int32_t pos) {
                         return do_prefix && pos > 0 && (pos == first_user_pos || (pos < first_user_pos && pos % prefix_step == 0));
                     };
+
+                    // [TAG_DFLASH_PREFILL_WINDOW] a drafter that looks back a fixed window reads the prompt rows only
+                    // within that window of the prompt's end and of the states the server may save and resume from:
+                    // the user message starts (the mid-prompt checkpoints, the first one pinned) and the SSD prefix
+                    // entries inside the system block; the checkpoints near the prompt's end lie in its window.
+                    // Prompts with media keep every row (their positions are not token indices).
+                    if (slot.spec) {
+                        llama_pos              pos_end = -1;
+                        std::vector<llama_pos> pos_saved;
+                        if (!has_mtmd && !slot.prompt.tokens.has_media() && !input_tokens.has_media()) {
+                            pos_end = (llama_pos) slot.task->n_tokens() - 1;
+                            for (const auto & sp : spans.spans) {
+                                if (sp.role == COMMON_CHAT_ROLE_USER && sp.pos > 0) {
+                                    pos_saved.push_back((llama_pos) sp.pos - 1);
+                                }
+                            }
+                            for (int32_t p = prefix_step; do_prefix && p < first_user_pos; p += prefix_step) {
+                                pos_saved.push_back(p - 1);
+                            }
+                        }
+                        common_speculative_set_prompt_states(slot.spec, slot.id, pos_end, pos_saved);
+                    }
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 

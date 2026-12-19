@@ -4006,6 +4006,19 @@ int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
 }
 
+int32_t llama_model_n_swa_all(const llama_model * model) {
+    const auto & hp = model->hparams;
+    if (model->arch == LLM_ARCH_DEEPSEEK4 || hp.swa_type != LLAMA_SWA_TYPE_STANDARD || hp.n_swa == 0) {
+        return 0;
+    }
+    for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+        if (!hp.is_swa(il)) {
+            return 0;
+        }
+    }
+    return (int32_t) hp.n_swa;
+}
+
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;
 }

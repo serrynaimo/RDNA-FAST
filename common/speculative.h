@@ -94,6 +94,12 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// [TAG_DFLASH_PREFILL_WINDOW] the prompt of seq_id about to be decoded: pos_end its last position (-1: unknown), pos_saved
+// the last positions of the states the server may save and resume from (checkpoints, SSD prefix entries). A drafter
+// whose every layer looks back n_swa positions then reads only the rows within n_swa of one of these points.
+void common_speculative_set_prompt_states(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end,
+                                          const std::vector<llama_pos> & pos_saved);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

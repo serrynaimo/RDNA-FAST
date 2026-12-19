@@ -16470,6 +16470,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 17408, n, 5120, {1, 1}, {1, 1}));
         }
     }
+    // ROCmFPX: Muse Glimmer 1.5's matrices (Q4_K: FFN up/gate, down, attention output) at the widths of DFlash's check
+    // pass: up to 8 columns run the half few-row WMMA kernel, 9-16 the full one ([TAG_MMQ_FEW_WMMA_MUL24], 2026-12-19)
+    for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{19968, 6656}, {6656, 19968}, {6656, 4096}}) {
+        for (int64_t n : {8, 16}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
     // ROCmFPX: the MMQ "fallback" kernels (weight rows not a multiple of the 64-row tile: 17400 rows) of the types whose
     // 16- / 32-column tiles spill under clang 24 at occupancy 2, and Q2_K's wider tiles (2026-11-05)
     for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_XXS}) {

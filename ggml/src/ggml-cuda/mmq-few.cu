@@ -895,7 +895,8 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
             mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
+                // [TAG_MMQ_FEW_WMMA_MUL24] full-rate 24-bit multiply, both factors fit (see the Q6_K decoder)
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(__mul24(C.x[v], ls));
                 sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
             }
         }
@@ -943,7 +944,10 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x,
             mmq_few_wmma(C_hi, yf.qs[1], b + i0 + 4);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
+                // [TAG_MMQ_FEW_WMMA_MUL24] a 32-bit multiply of a WMMA result is the quarter-rate v_mul_lo_u32 on RDNA (the
+                // compiler cannot bound it); the 24-bit one is full rate and exact here: |C| <= 16*32*128, |sc| <= 128
+                // (Q4_K/Q5_K: |C| <= 32*31*128, ls <= 63)
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(__mul24(C_lo.x[v], sc_lo) + __mul24(C_hi.x[v], sc_hi));
             }
         }
     }

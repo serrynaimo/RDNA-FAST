@@ -215,6 +215,7 @@ llama_context::llama_context(
     cparams.embeddings_nextn_dev = false;
     cparams.ctx_state_src        = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
+    embd_layer_inp_rows.resize(cparams.n_seq_max);
 
     cparams.ctx_type          = params.ctx_type;
 
@@ -1621,6 +1622,15 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
+void llama_context::set_embeddings_layer_inp_rows(llama_seq_id seq_id, llama_pos pos_tail, const llama_pos * wins, int32_t n_wins) {
+    if (seq_id < 0 || seq_id >= (llama_seq_id) embd_layer_inp_rows.size()) {
+        return;
+    }
+    auto & r = embd_layer_inp_rows[seq_id];
+    r.pos_tail = pos_tail;
+    r.wins.assign(wins, wins + (pos_tail >= 0 && wins && n_wins > 0 ? 2*n_wins : 0));
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -2750,7 +2760,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        bool extract_all_idxs = extract_layer_inputs(res, ubatch, n_tokens_prev, ubatch.n_tokens);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -3029,7 +3039,26 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     return n_outputs_max;
 }
 
-bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+bool llama_context::extract_layer_inputs(const llm_graph_result * res, const llama_ubatch & ubatch, size_t token_offset, size_t n_tokens) {
+    // [TAG_DFLASH_PREFILL_WINDOW] the runs [begin, end) of rows the caller reads; tensor-split backends require a zero
+    // source offset, so they copy every row
+    std::vector<std::pair<size_t, size_t>> runs;
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || ubatch.seq_id == nullptr || ubatch.pos == nullptr) {
+        runs.emplace_back(0, n_tokens);
+    } else {
+        for (size_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = ubatch.seq_id[i][0];
+            if (s >= 0 && s < (llama_seq_id) embd_layer_inp_rows.size() && !embd_layer_inp_rows[s].wanted(ubatch.pos[i])) {
+                continue;
+            }
+            if (!runs.empty() && runs.back().second == i) {
+                runs.back().second = i + 1;
+            } else {
+                runs.emplace_back(i, i + 1);
+            }
+        }
+    }
+
     bool extracted = false;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
@@ -3055,8 +3084,12 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
-        // Tensor-split backends require a zero source offset.
-        ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+        // Tensor-split backends require a zero source offset (they copy every row, see above).
+        for (const auto & run : runs) {
+            const size_t skip = run.first * row_floats;
+            ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset + skip, skip * sizeof(float),
+                                          (run.second - run.first) * row_floats * sizeof(float));
+        }
         extracted = true;
     }
     return extracted;
@@ -5158,6 +5191,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_embeddings_layer_inp_rows(llama_context * ctx, llama_seq_id seq_id, llama_pos pos_tail, const llama_pos * wins, int32_t n_wins) {
+    ctx->set_embeddings_layer_inp_rows(seq_id, pos_tail, wins, n_wins);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
