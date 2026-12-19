@@ -323,7 +323,8 @@ private:
 
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
-    void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+    // returns true if auto flash attention was resolved to disabled
+    bool resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     // outputs of the prompt-sized worst-case reserve: none with mtp_lean_reserve (the K/V-only shape)
     uint32_t reserve_n_outputs_pp(uint32_t n_tokens) const;
@@ -349,6 +350,7 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+    llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_expert_handoff_ptr expert_handoff; // [TAG_EXPERT_HANDOFF] replaces upstream's MoE cache
     const llama_expert_handoff * expert_handoff_shared = nullptr; // an MTP draft context: the target's
 

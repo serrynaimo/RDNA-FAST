@@ -589,7 +589,7 @@ llama_context::llama_context(
 
     // init the memory module
     if (!hparams.vocab_only) {
-        llama_memory_params params_mem = {
+        params_mem = {
             /*.type_k    =*/ params.type_k,
             /*.type_v    =*/ params.type_v,
             /*.swa_full  =*/ params.swa_full,
@@ -762,7 +762,7 @@ llama_context::~llama_context() {
     ggml_opt_free(opt_ctx);
 }
 
-void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
+bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
     const char * func = __func__;
     auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
         if (!enabled) {
@@ -812,9 +812,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         }
     };
 
+    bool fa_auto_disabled = false;
     if (cparams.auto_fa) {
         resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
         cparams.auto_fa = false;
+        fa_auto_disabled = !cparams.flash_attn;
     }
 
     if (cparams.auto_flid) {
@@ -836,6 +838,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
     }
+
+    return fa_auto_disabled;
 }
 
 // [TAG_RESERVE_TOP] diagnostics (LLAMA_RESERVE_TOP=N): the N largest allocations of a graph about to be reserved, at
@@ -883,6 +887,7 @@ static void llama_print_reserve_top(ggml_backend_buffer_type_t buft, ggml_cgraph
     for (size_t i = 0; i < ops.size() && i < 12; ++i) {
         LLAMA_LOG_INFO("%s: per op %-16s %5d tensors %9.1f MiB\n", __func__, ops[i].first.c_str(), ops[i].second.second, ops[i].second.first/mib);
     }
+
 }
 
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
@@ -1005,7 +1010,24 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
-    resolve_fused_ops(mctx.get(), n_seqs);
+    // auto flash attention is resolved only in the first reserve, before anything is stored in the memory
+    const bool fa_auto_disabled = resolve_fused_ops(mctx.get(), n_seqs);
+
+    // the memory was created before auto flash attention was resolved, with V laid out for flash attention;
+    // without it that layout costs a full V transpose per layer and token, so recreate the (still empty) memory
+    if (fa_auto_disabled && memory) {
+        LLAMA_LOG_INFO("%s: flash attention disabled, recreating the memory with transposed V\n", __func__);
+        mctx.reset();
+        memory.reset();
+        memory.reset(model.create_memory(params_mem, cparams));
+        mctx = memory->init_full();
+        if (!mctx) {
+            throw std::runtime_error("failed to initialize memory module");
+        }
+    }
+
+    // only the recreate above uses the memory parameters
+    params_mem.mem_other = nullptr;
 
     // reserve worst-case graph
     int n_splits_pp        = -1;
