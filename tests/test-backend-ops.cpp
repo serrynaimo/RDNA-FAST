@@ -15867,6 +15867,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nb : {12, 20, 64}) {
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 4, 768, nb, 2, 17));
     }
+    // upstream d2413cefa: grouped Q heads with padding (GQA 3 and 12) and a GQA 12 query count on each side of the MMA cutoff
+    for (int64_t nb : {4, 65}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 1, 12, 768, nb, 2, 17));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2,  2, 768, 32, 2, 17));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias( 64, 2,  3, 768, 16, 2, 17));
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias( 64, 1, 12, 768,  8, 2, 17));
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768,   1, 1,   17, true, type));
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768,   7, 2,   17, true, type));
