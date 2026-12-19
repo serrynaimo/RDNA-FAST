@@ -49,14 +49,14 @@ The drafter guesses up to 15 tokens at a time from Glimmer's own hidden states, 
 pays on code and tool calls, and most on edits that copy text; on prose it does little. To make room for it on a 20 GB
 card, the command keeps 128k of context with 4-bit KV and processes prompts 512 tokens at a time (`-ub 512`), and
 `--spec-draft-n-ubatch 256` keeps the drafter's own working memory small. Prompts lose about a quarter of their speed
-for it. For 192k of context and faster prompts, leave the drafter out ([below](#192k-without-the-drafter)).
+for it.
 
 ## Speed
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, 19 December 2026 (build 14156, the code of v1.2.9). One run of
 each request, reasoning effort low.
 
-| | The command above | 192k without the drafter |
+| | The command above | Without the drafter |
 | --- | ---: | ---: |
 | Code, 2,300-3,500 tokens | 123 t/s | 38.0 t/s |
 | An edit that copies most of its prompt\* | 238 t/s | 38.0 t/s |
@@ -68,37 +68,24 @@ each request, reasoning effort low.
 | A small image, sent to answered | 4.5-4.7 s | 6.2-6.4 s |
 | Load, start to first request | about 23 s | 10-22 s |
 
-\* Measured with the drafter at `-c 32768`, one slot and q8_0 KV; the rest with the commands as given.
+Without the drafter = n-gram drafting (`--spec-type ngram-map-k4v --spec-draft-n-max 4`) at 192k, q8_0 KV and
+`-ub 2048`.
+
+\* Measured with the drafter at `-c 32768`, one slot and q8_0 KV.
 
 An 80k and a 20k-token prompt sent together ran at 684 and 664 t/s, both done in 140 s, and the VRAM stayed at 17.7 GB.
-
-## 192k without the drafter
-
-In the command above, delete the `-md` line and replace the `-c`, `-ctk` and `--spec-type` lines with:
-
-```
-  -c 196608 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
-  -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 ^
-  --spec-type ngram-map-k4v --spec-draft-n-max 4 ^
-```
-
-Answers stay at about 38 t/s, code included, and long prompts stay above 1,000 t/s. Also 17.7 GB of VRAM. Same day and
-build, one run of each request, reasoning effort low:
-
-| | |
-| --- | ---: |
-| 6k / 24k / 48k-token prompt | 1,125 / 1,117 / 1,033 t/s |
-| Answers, 800-3,500 tokens at temperature 1 | 37.1-38.0 t/s |
-| Answers, short, with a tool call | 38.5-38.9 t/s |
-| Answers after a 6k / 24k / 48k-token prompt | 36.8 / 35.6 / 32.9 t/s |
-| Two answers at once | 34.7 t/s each, 60 together |
-| An 8k-token conversation back from the SSD after a restart | 3.0 s instead of 8.0 s |
 
 ## 24 GB cards and up
 
 With 24 GB (RX 7900 XTX, Radeon PRO W7800, Radeon AI PRO R9700) the drafter fits beside 192k of context and full-speed
-prompts: in the command above, replace the `-c` and `-ctk` lines with the 192k ones and keep the rest. That needs about
-20 GB. Not measured on a 24 GB card yet.
+prompts. In the command above, replace the `-c` and `-ctk` lines with:
+
+```
+  -c 196608 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
+  -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 ^
+```
+
+That needs about 20 GB. Not measured on a 24 GB card yet.
 
 ## What we learned
 
