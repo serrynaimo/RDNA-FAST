@@ -680,7 +680,13 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
             if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
                 *(float *) ds = d;
             } else {
+#if defined(RDNA3)
+                // [TAG_MMQ_FEW_WMMA_MINS] d as a float, the sum in the sums part
+                *(float *) ds = d;
+                ((half *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2 + 8*2*2))[g*8 + s] = __float2half(sum);
+#else
                 *(half2 *) ds = make_half2(d, sum);
+#endif // defined(RDNA3)
             }
         }
         return;
