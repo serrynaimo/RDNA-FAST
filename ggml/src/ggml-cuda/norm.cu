@@ -3,7 +3,7 @@
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
-static __global__ void norm_f32(const float * x,
+static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x,
                                 float *       dst,
                                 const int     ncols,
                                 const int     nchannels,
@@ -63,7 +63,7 @@ static __global__ void norm_f32(const float * x,
 }
 
 template <int block_size>
-static __global__ void group_norm_f32(const float * x, float * dst, const int group_size, const int ne_elements, const float eps) {
+static __global__ void __launch_bounds__(block_size, 1) group_norm_f32(const float * x, float * dst, const int group_size, const int ne_elements, const float eps) {
     // blockIdx.x: num_groups idx
     // threadIdx.x: block_size idx
     const int start =     blockIdx.x*group_size + threadIdx.x;
@@ -124,7 +124,7 @@ static __device__ __forceinline__ void rms_norm_store4(T * dst, const int i, con
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float>
-static __global__ void rms_norm_f32(const T *     x,
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
                                     const int     nchannels,
@@ -270,7 +270,7 @@ static __global__ void rms_norm_f32(const T *     x,
 }
 
 template <int block_size>
-static __global__ void rms_norm_back_f32(
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_back_f32(
         const float * grad, const float * xf, float * dst, const int ncols, const float eps) {
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
     const int tid = threadIdx.x;
@@ -357,7 +357,7 @@ static __global__ void rms_norm_back_f32(
 // }
 
 template <int block_size>
-static __global__ void l2_norm_f32(
+static __global__ void __launch_bounds__(block_size, 1) l2_norm_f32(
         const float * x, float * dst, const int ncols, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps) {
     const int nrows = gridDim.x;
@@ -404,7 +404,7 @@ static __global__ void l2_norm_f32(
 // [RDNA-FAST] has_scale: Inkling's clips fold the SCALE into the weights after them (TAG_INKLING_FOLDS), without it the
 // value is l2_norm_f32's scale*x exactly
 template <int block_size, bool has_w, bool has_scale, bool has_f>
-static __global__ void l2_clip_f32(
+static __global__ void __launch_bounds__(block_size, 1) l2_clip_f32(
         const float * x, const float * w, const float * f, float * dst, const int ncols, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
         const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
