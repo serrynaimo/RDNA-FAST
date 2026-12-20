@@ -359,6 +359,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "XLMRobertaForSequenceClassification": "bert",
     "XLMRobertaModel": "bert",
     "XverseForCausalLM": "xverse",
+    "Y2kSwaForCausalLM": "aion",
     "YoutuForCausalLM": "deepseek",
     "YoutuVLForConditionalGeneration": "deepseek",
     "ZayaForCausalLM": "zaya1",
