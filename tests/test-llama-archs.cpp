@@ -874,7 +874,7 @@ static int test_qwen4exp_split_ple(const size_t seed, const float stdev) {
         }
         auto draft = get_model_and_ctx(with_mtp.get(), nullptr, seed, stdev, {dev}, LLAMA_SPLIT_MODE_LAYER, false, nullptr, 0, true);
         llama_set_embeddings_nextn(draft.second.get(), true, true);
-        const int n_embd = llama_model_n_embd_out(target.first.get());
+        const int n_embd = llama_model_n_embd_nextn(target.first.get());
         std::vector<float> hidden(n_embd);
         std::memcpy(hidden.data(), llama_get_embeddings_nextn_ith(target.second.get(), 0), n_embd * sizeof(float));
         common_batch batch(draft.second.get());
@@ -936,7 +936,7 @@ static int test_mtp_dev_rows(const llm_arch arch, const size_t seed, const float
         llama_set_embeddings_nextn(ctx_tgt, true, false);
         llama_set_embeddings_nextn(ctx_dft, true, true);
 
-        const int32_t n_embd  = llama_model_n_embd_out(draft.first.get());
+        const int32_t n_embd  = llama_model_n_embd_nextn(draft.first.get());
         const int32_t n_batch = (int32_t) llama_n_batch(ctx_tgt);
 
         // the pending row of the sequence (the last row of an earlier batch in the server)
