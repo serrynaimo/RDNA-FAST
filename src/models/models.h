@@ -2689,10 +2689,10 @@ struct llama_model_quark : public llama_model_base {
     void load_arch_tensors(llama_model_loader & ml) override;
 
     struct graph : public llm_build_lfm_base {
-        graph(const llm_graph_params & params);
+        graph(const llama_model & model, const llm_graph_params & params);
 
         // multi-head gated value residual: mixes the anchor values of layer 0 into the values of layer il
-        ggml_tensor * build_value_residual(ggml_tensor * x, ggml_tensor * v, ggml_tensor * v0_t, int il);
+        ggml_tensor * build_value_residual(const llama_model & model, ggml_tensor * x, ggml_tensor * v, ggml_tensor * v0_t, int il);
     };
 
     llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;

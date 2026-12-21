@@ -3105,7 +3105,7 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
     return h;
 }
 
-ggml_tensor * llm_graph_context::build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const {
+ggml_tensor * llm_graph_context::build_rope(const llama_model & model, ggml_tensor * cur, ggml_tensor * pos, int il) const {
     const llama_rope_params rp = model.get_rope_params(cparams, il);
     if (rp.n_rot == 0) {
         return cur;

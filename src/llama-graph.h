@@ -1389,7 +1389,7 @@ struct llm_graph_context {
     ggml_tensor * build_inp_pos() const;
 
     // [RDNA-FAST] upstream 6023692b1: RoPE with the model's parameters for layer il (llama_model::get_rope_params)
-    ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;
+    ggml_tensor * build_rope(const llama_model & model, ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
     ggml_tensor * build_inp_mean() const;

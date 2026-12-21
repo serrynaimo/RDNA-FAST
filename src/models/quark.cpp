@@ -109,17 +109,17 @@ llama_rope_params llama_model_quark::get_rope_params(const llama_cparams & cpara
 }
 
 std::unique_ptr<llm_graph_context> llama_model_quark::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(*this, params);
 }
 
-ggml_tensor * llama_model_quark::graph::build_value_residual(ggml_tensor * x, ggml_tensor * v, ggml_tensor * v0_t, int il) {
+ggml_tensor * llama_model_quark::graph::build_value_residual(const llama_model & model, ggml_tensor * x, ggml_tensor * v, ggml_tensor * v0_t, int il) {
     const auto & layer = model.layers[il];
 
     const int64_t n_kv   = hparams.n_head_kv(il);
     const int64_t n_kv_0 = hparams.n_head_kv(0);
 
     // z = W_z x / sqrt(n_embd): n_kv gate logits, then n_kv x n_kv_0 mixing logits
-    ggml_tensor * z = build_lora_mm(layer.attn_value_res_z, x);
+    ggml_tensor * z = build_lora_mm(layer.attn_value_res_z, x, nullptr);
     z = ggml_scale(ctx0, z, 1.0f / sqrtf(float(n_embd)));
     cb(z, "vres_z", il);
 
@@ -140,7 +140,7 @@ ggml_tensor * llama_model_quark::graph::build_value_residual(ggml_tensor * x, gg
     return v;
 }
 
-llama_model_quark::graph::graph(const llm_graph_params & params) : llm_build_lfm_base(params) {
+llama_model_quark::graph::graph(const llama_model & model, const llm_graph_params & params) : llm_build_lfm_base(params) {
     // checked in load_arch_hparams: the same for keys and values in every layer
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
@@ -176,26 +176,26 @@ llama_model_quark::graph::graph(const llm_graph_params & params) : llm_build_lfm
         if (il == 0) {
             v0_t = ggml_cont(ctx0, ggml_permute(ctx0, Vcur, 1, 0, 2, 3));
         } else {
-            Vcur = build_value_residual(x, Vcur, v0_t, il);
+            Vcur = build_value_residual(model, x, Vcur, v0_t, il);
         }
 
         Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
         Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
 
-        Qcur = build_rope(Qcur, inp_pos, il);
-        Kcur = build_rope(Kcur, inp_pos, il);
+        Qcur = build_rope(model, Qcur, inp_pos, il);
+        Kcur = build_rope(model, Kcur, inp_pos, il);
 
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);
 
         ggml_tensor * y = build_attn(inp_hybrid->get_attn(),
-                layer.wo, NULL,
+                layer.wo, NULL, layer.wo_s,
                 Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
         cb(y, "attn_out", il);
 
         if (hparams.is_swa(il)) {
-            ggml_tensor * y_conv = build_lfm_shortconv(mctx_recr, inp_hybrid->get_recr(), x, il);
+            ggml_tensor * y_conv = build_lfm_shortconv(model, mctx_recr, inp_hybrid->get_recr(), x, il);
 
             // lerp(y_conv, y_attn, local_mix)
             y = ggml_add(ctx0, y_conv, ggml_mul(ctx0, ggml_sub(ctx0, y, y_conv), layer.local_mix));
@@ -217,9 +217,9 @@ llama_model_quark::graph::graph(const llm_graph_params & params) : llm_build_lfm
         cb(h, "ffn_norm", il);
 
         h = build_ffn(h,
-                layer.ffn_up,   NULL,
-                layer.ffn_gate, NULL,
-                layer.ffn_down, NULL,
+                layer.ffn_up,   NULL, layer.ffn_up_s,
+                layer.ffn_gate, NULL, layer.ffn_gate_s,
+                layer.ffn_down, NULL, layer.ffn_down_s,
                 NULL, LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
         cb(h, "ffn_out", il);
 
@@ -236,7 +236,7 @@ llama_model_quark::graph::graph(const llm_graph_params & params) : llm_build_lfm
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_lora_mm(model.output, cur, model.output_s);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

@@ -6,6 +6,7 @@
 #include "test-util.h"
 
 #include "common.h"
+#include "../../src/llama-ext.h" // llama_arch_from_string
 
 #include <cmath>
 #include <numeric>

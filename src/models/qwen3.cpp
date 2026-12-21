@@ -105,7 +105,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone(const llama_model & model
             cb(Qcur, "Qcur_normed", il);
 
             // [RDNA-FAST] the SWA layers take the model's per-layer RoPE (Aion: plain RoPE, upstream 6023692b1 / 77aef257b)
-            Qcur = hparams.is_swa(il) ? build_rope(Qcur, inp_pos, il) : ggml_rope_ext(
+            Qcur = hparams.is_swa(il) ? build_rope(model, Qcur, inp_pos, il) : ggml_rope_ext(
                     ctx0, Qcur, inp_pos, nullptr,
                     n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                     ext_factor, attn_factor, beta_fast, beta_slow
@@ -114,7 +114,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone(const llama_model & model
             Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
             cb(Kcur, "Kcur_normed", il);
 
-            Kcur = hparams.is_swa(il) ? build_rope(Kcur, inp_pos, il) : ggml_rope_ext(
+            Kcur = hparams.is_swa(il) ? build_rope(model, Kcur, inp_pos, il) : ggml_rope_ext(
                     ctx0, Kcur, inp_pos, nullptr,
                     n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                     ext_factor, attn_factor, beta_fast, beta_slow
