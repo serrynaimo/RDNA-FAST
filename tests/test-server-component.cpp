@@ -191,17 +191,16 @@ static void test_utf8(testing & t) {
     });
 
     t.test("realtime text split across tokens", [](testing & t) {
-        common_chat_input pending;
-        pending.append("a\xE6", 1);
-        const auto first = server_realtime_take_text(pending);
-        t.assert_equal("complete prefix", std::string("a"), first.text);
-        pending.append("\xB5", 2);
+        // [RDNA-FAST] our realtime text is a std::string (vanilla #31978 common_chat_input not taken there)
+        std::string pending = "a\xE6";
+        const std::string first = server_realtime_take_text(pending);
+        t.assert_equal("complete prefix", std::string("a"), first);
+        pending += "\xB5";
         t.assert_true("still incomplete", server_realtime_take_text(pending).empty());
-        pending.append("\x84", 3);
-        const auto last = server_realtime_take_text(pending);
-        t.assert_true("valid delta", is_valid_utf8(last.text));
-        t.assert_equal("joined text", std::string("a\xE6\xB5\x84"), first.text + last.text);
-        t.assert_true("token alignment", last.tokens == llama_tokens({LLAMA_TOKEN_NULL, 2, 3}));
+        pending += "\x84";
+        const std::string last = server_realtime_take_text(pending);
+        t.assert_true("valid delta", is_valid_utf8(last));
+        t.assert_equal("joined text", std::string("a\xE6\xB5\x84"), first + last);
         t.assert_true("drained", pending.empty());
     });
 
