@@ -801,6 +801,25 @@ struct llama_hadamard {
     llama_hadamard_rotations inv; // latent lookup table -> inverse transform
 };
 
+// [RDNA-FAST] the per-layer RoPE parameters of upstream 6023692b1 (#31683), ported only as far as the models that override
+// them need it (Aion, Quark: plain RoPE on their SWA layers). Our other graphs keep their explicit ggml_rope_ext calls, and
+// the K-shift does not read these.
+struct llama_rope_params {
+    int32_t n_rot      = 0; // 0 if the layer has no RoPE
+    int32_t n_offs     = 0; // first rotated dim in a cached K head
+    int32_t type       = LLAMA_ROPE_TYPE_NONE;
+    int32_t n_ctx_orig = 0;
+
+    float freq_base   = 0.0f;
+    float freq_scale  = 0.0f;
+    float ext_factor  = 0.0f;
+    float attn_factor = 0.0f;
+    float beta_fast   = 0.0f;
+    float beta_slow   = 0.0f;
+
+    ggml_tensor * factors = nullptr;
+};
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -1069,6 +1088,9 @@ struct llama_model {
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
+
+    // [RDNA-FAST] upstream 6023692b1: the RoPE of layer il, models override it (see llama_rope_params)
+    virtual llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const;
 
     llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
 
