@@ -342,7 +342,8 @@ struct case_rollback : ctx_test {
     }
 };
 
-// decode a prompt into seq 0, share its cells with the other sequences, then keep decoding all of them/nstruct case_shared_seq_reserve : ctx_test {
+// decode a prompt into seq 0, share its cells with the other sequences, then keep decoding all of them
+struct case_shared_seq_reserve : ctx_test {
     enum share_mode {
         SHARE_CP,          // seq_cp of the prompt
         SHARE_CP_FULL,     // same, and the sequences hold more tokens together than the cache has cells
