@@ -15757,6 +15757,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // ROCmFPX [TAG_FA_MMA_KVQ]: on AMD the WMMA / MFMA kernel reads q4_0 and q8_0 K/V in place (1-3 query rows from 8k cells
+    // on, below that the vector kernel): head 64 / 128 / 256 with GQA 2 / 8 / 16, a KV length off the tile size (113) and a
+    // longer one (3072), 1 to 75 rows. Muse Glimmer 1.5's shape (head 128, GQA 16) also with attention sinks.
+    for (ggml_type type_KV : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+        for (int64_t hs : {64, 128, 256}) {
+            for (int64_t nr2 : {2, 8, 16}) {
+                for (int64_t kv : {113, 3072}) {
+                    for (int64_t nb : {1, 2, 4, 8, 16, 75}) {
+                        test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                        if (hs == 128 && nr2 == 16) {
+                            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {nr2, 1}, kv, nb, true, true, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                        }
+                    }
+                }
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0));
@@ -16603,6 +16620,41 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t kv : {16384, 49152}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {8, 1}, kv, 512, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {7, 1}, kv, 512, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+
+    // ROCmFPX: Muse Glimmer 1.5's attention (head 128, 2 KV heads with GQA 16): a decode token, the n-gram drafts of the q8_0
+    // recipe (2 / 4 rows), 8 rows (the vector kernel's limit) and the DFlash check pass of 16 rows, over a sliding-window lane (3k)
+    // and the global layers at 16k / 64k / 128k, on q4_0 and q8_0 caches ([TAG_FA_MMA_KVQ] read in place by the WMMA kernel) and
+    // on f16; 1 / 2 rows over 1k-8k cells (where the vector kernel's decode step meets the WMMA kernel) and 32 rows to a
+    // 1024-row prompt batch (prod's -ub) at 16k / 64k (where the f16 copy pays off again)
+    for (ggml_type t : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t kv : {3072, 16384, 65536, 131072}) {
+            for (int64_t nb : {1, 2, 4, 8, 16}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t));
+            }
+        }
+        for (int64_t kv : {1024, 2048, 4096, 8192}) {
+            for (int64_t nb : {1, 2}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t));
+            }
+        }
+        for (int64_t kv : {16384, 65536}) {
+            for (int64_t nb : {32, 64, 128, 256, 1024}) {
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t));
+            }
+        }
+    }
+
+    // ROCmFPX [TAG_FA_MMA_KVQ]: head 256 on a q4_0 cache, read in place from 9 rows (below: the q4_0 tile kernel) up to 2,048
+    // query columns per KV head (above: the f16 copy): Qwen4-35B-A3B (2 KV heads x GQA 8, -ub 4096) and Swift 1.5 27B
+    // (4 KV heads x GQA 6, -ub 2048), a check pass of 16 rows and prompt batches
+    for (int64_t kv : {16384, 65536}) {
+        for (int64_t nb : {16, 512, 4096}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+        }
+        for (int64_t nb : {16, 512, 2048}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+        }
     }
 
     // ROCmFPX: the 3-bit stock types against IQ4_XS on a dense model's FFN matrix (Nanbeige4.3-33B ffn_up: 22016 x 7168,

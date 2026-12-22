@@ -886,6 +886,15 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel_unbiased(const int devi
         }
     }
 
+    // [TAG_FA_MMA_KVQ] a q4_0 / q8_0 cache with packed GQA heads: the WMMA / MFMA kernel reads it in place and loads each K/V
+    // tile once for ncols2 query heads, the vector kernel reads the cache once per query head. Muse Glimmer 1.5 (GQA 16) on an
+    // RX 7900 XT, q4_0 at 64k cells: 8 rows 1.27 -> 0.26 ms, 4 rows 0.67 -> 0.16, 1 row 0.27 -> 0.11; q8_0 alike. 1-3 rows
+    // stay on the vector kernel below 8k cells, where it is faster (1 row at 4k: 22 vs 24 us; at 8k: 39 vs 28).
+    if ((amd_wmma_available(cc) || amd_mfma_available(cc)) && gqa_opt_applies && gqa_ratio % 2 == 0 &&
+            (Q->ne[1] >= 4 || K->ne[1] >= 8192) && ggml_cuda_fattn_mma_kvq_type(cc, dst) != GGML_TYPE_F16) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
     // [TAG_FP8_KV] an FP8 cache decodes like a quantized one: the vector kernel reads its bytes, where the f16 kernels
     // would first copy the whole cache to f16 for each step
     const bool kv_f8 = K->type == GGML_TYPE_F8_E4M3 || V->type == GGML_TYPE_F8_E4M3;
@@ -1060,10 +1069,12 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = !ggml_cuda_fattn_tile_reads_q4_0(ggml_cuda_info().devices[device].cc, dst);
             need_f16_V = !ggml_cuda_fattn_tile_reads_q4_0(ggml_cuda_info().devices[device].cc, dst);
             break;
-        case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
-            break;
+        case BEST_FATTN_KERNEL_MMA_F16: {
+            // [TAG_FA_MMA_KVQ] no f16 copy of a q4_0 / q8_0 cache the kernel reads in place
+            const bool kvq = ggml_cuda_fattn_mma_kvq_type(ggml_cuda_info().devices[device].cc, dst) != GGML_TYPE_F16;
+            need_f16_K = !kvq;
+            need_f16_V = !kvq;
+        } break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
