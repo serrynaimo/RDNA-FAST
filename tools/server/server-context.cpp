@@ -1911,12 +1911,16 @@ private:
 
             // a cached prompt longer than the request can be truncated in place only when
             // both contexts support unbounded partial removal (dense KV); recurrent/hybrid
-            // entries are usable at their exact boundary or through a checkpoint
+            // entries, and with a sliding window those longer than it, are usable at their
+            // exact boundary or through a checkpoint
             prompt_cache->partial_seq_rm =
                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
                 (!ctx_dft || ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+            prompt_cache->n_swa = n_swa;
             SRV_INF("prompt cache: entries longer than the request are %s\n",
-                    prompt_cache->partial_seq_rm ? "truncated in place" : "usable at their exact boundary or via a checkpoint (recurrent/hybrid memory)");
+                    prompt_cache->can_truncate_any() ? "truncated in place" :
+                    prompt_cache->partial_seq_rm     ? "usable at their exact boundary or via a checkpoint (sliding window)" :
+                                                       "usable at their exact boundary or via a checkpoint (recurrent/hybrid memory)");
 
             prompt_cache->disk_min_tokens = (size_t) std::max(0, params_base.cache_disk_min_tokens);
             prompt_cache->disk_max_ckpts  = params_base.cache_disk_checkpoints;
@@ -2463,7 +2467,8 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt });
+            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt,
+                            n_swa > 0 ? llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id) : -1 });
         }
         return res;
     }
@@ -3376,6 +3381,18 @@ private:
         return true;
     }
 
+    // [TAG_CKPT_BUFFERS] the buffers of dropped checkpoints, for the next ones: a sliding-window checkpoint is ~65 MB, and
+    // allocating, zeroing and freeing that much takes longer (~12 ms) than reading the state into it
+    std::vector<std::pair<std::vector<uint8_t>, std::vector<uint8_t>>> ckpt_buffers;
+
+    std::list<common_prompt_checkpoint>::iterator drop_checkpoint(
+            std::list<common_prompt_checkpoint> & checkpoints, std::list<common_prompt_checkpoint>::iterator it) {
+        if (ckpt_buffers.size() < 2) {
+            ckpt_buffers.emplace_back(std::move(it->data_tgt), std::move(it->data_dft));
+        }
+        return checkpoints.erase(it);
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // pinned: the checkpoint at the start of the first user message (end of the system prompt +
     //         tools block). It is what a conversation falls back to when the client rewrites or
@@ -3435,7 +3452,7 @@ private:
             SLT_TRC(slot, "erasing context checkpoint to stay within budget (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", gap after removal = %" PRId64 ", size = %.3f MiB)\n",
                     it_victim->pos_min, it_victim->pos_max, it_victim->n_tokens, gap_best, (float) it_victim->size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(it_victim);
+            drop_checkpoint(slot.prompt.checkpoints, it_victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3444,20 +3461,7 @@ private:
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if (it->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
-                    it = slot.prompt.checkpoints.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-
-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
-        {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
-                if (it->n_tokens == n_tokens_new) {
-                    SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", it->n_tokens);
-                    it = slot.prompt.checkpoints.erase(it);
+                    it = drop_checkpoint(slot.prompt.checkpoints, it);
                 } else {
                     ++it;
                 }
@@ -3468,6 +3472,12 @@ private:
 
         cur.id_task = id_task;
         cur.pinned  = pinned;
+
+        if (!ckpt_buffers.empty()) {
+            cur.data_tgt = std::move(ckpt_buffers.back().first);
+            cur.data_dft = std::move(ckpt_buffers.back().second);
+            ckpt_buffers.pop_back();
+        }
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
@@ -5154,7 +5164,7 @@ private:
                                     const auto & cur = *it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
-                                        it = slot.prompt.checkpoints.erase(it);
+                                        it = drop_checkpoint(slot.prompt.checkpoints, it);
                                     } else {
                                         ++it;
                                     }
@@ -5332,7 +5342,7 @@ private:
                     const int32_t prefix_step = params_base.cache_disk_prefix_step;
                     const bool do_prefix =
                             prefix_step > 0 && first_user_pos > 0 &&
-                            prompt_cache && prompt_cache->disk_enabled() && !prompt_cache->partial_seq_rm &&
+                            prompt_cache && prompt_cache->disk_enabled() && !prompt_cache->can_truncate_any() &&
                             slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                             !has_mtmd && !slot.prompt.tokens.has_media();
 
@@ -5491,6 +5501,18 @@ private:
                             is_first_user_message ||
                             is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
+
+                    // [TAG_CKPT_SMALL_STEP] a small step of a running conversation (a tool result) starts between two rollback
+                    // points: the one the last prompt left 4 tokens before its end, and the one this prompt leaves. With less
+                    // than 512 tokens since the former, a third at the start saves less than it costs on every such step.
+                    // Sliding window only: a recurrent state cannot go back at all without a checkpoint.
+                    if (do_checkpoint && n_swa_reuse > 0 && slot.stats.n_prompt_processed == 0 && !is_user_start &&
+                            !slot.prompt.checkpoints.empty()) {
+                        const int64_t n_since = n_tokens_start - slot.prompt.checkpoints.back().n_tokens;
+                        if (n_since >= 0 && n_since < 512) {
+                            do_checkpoint = false;
+                        }
+                    }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

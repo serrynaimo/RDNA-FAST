@@ -286,11 +286,10 @@ static void test_server_prompt_reuse(testing & t) {
         server_prompt res;
         res.tokens = server_tokens(toks, false);
         for (const auto & range : checkpoints) {
-            auto ckpt = std::make_shared<common_prompt_checkpoint>();
-            ckpt->pos_min  = range[0];
-            ckpt->pos_max  = range[1];
-            ckpt->n_tokens = range[1] + 1;
-            res.checkpoints.push_back(std::move(ckpt));
+            auto & ckpt = res.checkpoints.emplace_back(); // held by value here
+            ckpt.pos_min  = range[0];
+            ckpt.pos_max  = range[1];
+            ckpt.n_tokens = range[1] + 1;
         }
         return res;
     };
@@ -338,12 +337,60 @@ static void test_server_prompt_reuse(testing & t) {
         // the token at 104 needs the positions 97 to 103, the live state starts too late for a cut at 104
         res = prompt.get_reuse(104, true, 8, pos_min);
         t.assert_true("cut at 104, checkpoint", res.ckpt != nullptr);
-        t.assert_equal("cut at 104, n_past", 99, res.n_past);
-        t.assert_equal("cut at 104, pos_next", 99, res.pos_next);
+        t.assert_equal("cut at 104, n_past", 100, res.n_past);
+        t.assert_equal("cut at 104, pos_next", 100, res.pos_next);
+
+        // the prompt ends or changes right where the checkpoint's last token is: its state is cut by that token
+        res = prompt.get_reuse(99, true, 8, pos_min);
+        t.assert_true("cut at 99, checkpoint", res.ckpt != nullptr);
+        t.assert_equal("cut at 99, n_past", 99, res.n_past);
 
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+
+        // a prompt that never outgrew the window can be cut anywhere
+        res = prompt.get_reuse(50, true, 128, 0);
+        t.assert_true("whole prompt in the window, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("whole prompt in the window, n_past", 50, res.n_past);
+    });
+
+    // [TAG_CACHE_SWA] which cached prompt is a better start: a state longer than the sliding window cannot be cut in place
+    t.test("cache swa", [&](testing & t) {
+        const auto request = [](size_t n_shared) {
+            llama_tokens toks(120, 1);
+            for (size_t i = 0; i < n_shared; i++) {
+                toks[i] = 100 + (llama_token) i;
+            }
+            return server_tokens(toks, false);
+        };
+        const auto has_better = [&](bool partial, int32_t n_swa, std::vector<std::array<llama_pos, 2>> ckpts, size_t n_shared) {
+            server_prompt_cache cache(-1, 0);
+            cache.partial_seq_rm = partial;
+            cache.n_swa          = n_swa;
+            cache.states.emplace_back();
+            cache.states.back().prompt = make_prompt(std::move(ckpts));
+            return cache.has_better(server_prompt(), request(n_shared), {});
+        };
+
+        t.assert_true("dense, cut in place",                 has_better(true,    0, {},           104));
+        t.assert_true("window, no checkpoint",              !has_better(true,    8, {},           104));
+        t.assert_true("window, checkpoint after the cut",   !has_better(true,    8, {{100, 107}}, 104));
+        t.assert_true("window, checkpoint before the cut",   has_better(true,    8, {{92, 99}},   104));
+        t.assert_true("window, exact boundary",              has_better(true,    8, {},           110));
+        t.assert_true("window as long as the prompt",        has_better(true,  110, {},           104));
+        t.assert_true("recurrent, no checkpoint",           !has_better(false,   0, {},           104));
+        t.assert_true("recurrent, checkpoint",               has_better(false,   0, {{99, 99}},   104));
+
+        // what a slot keeps: its live window may reach back far enough, else a checkpoint
+        server_prompt_cache cache(-1, 0);
+        cache.partial_seq_rm = true;
+        cache.n_swa          = 8;
+        const auto slot = make_prompt({{82, 89}});
+        t.assert_equal("live window reaches the cut",  (size_t) 104, cache.slot_eff_tokens(slot, 104,  96));
+        t.assert_equal("live window starts too late",  (size_t)  90, cache.slot_eff_tokens(slot, 104, 102));
+        t.assert_equal("live window not known",        (size_t)  90, cache.slot_eff_tokens(slot, 104,  -1));
+        t.assert_equal("whole prompt",                 (size_t) 110, cache.slot_eff_tokens(slot, 110, 102));
     });
 }
 

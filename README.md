@@ -320,7 +320,9 @@ Qwen3.8 is a hybrid (16 attention + 48 recurrent layers), and recurrent state
 cannot be rolled back to an arbitrary prefix, so stock llama.cpp re-prefills a
 conversation from scratch once another request has taken its slot. Here the
 conversation is written to SSD together with its checkpoints and restored when
-it returns:
+it returns. Models with a sliding attention window have the same limit and use
+the cache the same way: Muse Glimmer 1.5 answers in a new session with a known
+20k system prompt in 0.8 s instead of 20.5 s. The table is Qwen3.8's:
 
 | situation | stock | this runtime, median (range) |
 |---|---|---|

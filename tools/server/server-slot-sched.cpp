@@ -42,7 +42,10 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // a prompt that never outgrew the window is there from its first token
+    const bool swa_whole = n_swa > 0 && pos_min == 0 && tokens.size() <= (size_t) n_swa;
+
+    if (pos_min < pos_min_thold || swa_whole) {
         return res;
     }
 
@@ -69,7 +72,9 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 
     const auto & cur = *it;
 
-    res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
+    // a state holds everything the token after its last one attends to: go on right there. (upstream starts one token
+    // earlier with SWA; a batch that ends where the checkpoint was made then costs a pass for that one token)
+    res.pos_next = std::min(res.pos_next, cur.pos_max + 1);
     res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
     res.ckpt     = &cur;
 
@@ -217,13 +222,14 @@ static bool server_prompt_cache_tokens_equal(const server_tokens & expected, con
 // Number of tokens of `tokens_new` that a cached state with `cached` tokens and common
 // prefix `lcp` actually saves once restored into a slot:
 //  - the whole prefix when the entry ends exactly there, or the target can drop the tail
-//    in place (dense KV);
+//    in place (`truncate`, see server_prompt_cache::can_truncate);
 //  - otherwise the newest checkpoint at or before the divergence (`ckpt_n`, 0 = none):
-//    recurrent/hybrid state cannot be truncated, so the slot rolls back to that
-//    checkpoint and re-prefills from it;
+//    a recurrent/hybrid state cannot be truncated, one with a sliding window misses the
+//    positions before the cut, so the slot rolls back to that checkpoint and re-prefills
+//    from it;
 //  - 0 when neither applies (the slot would have to start cold).
-static size_t server_prompt_cache_eff_tokens(size_t cached, size_t lcp, bool partial_rm, int64_t ckpt_n) {
-    if (lcp == cached || partial_rm) {
+static size_t server_prompt_cache_eff_tokens(size_t cached, size_t lcp, bool truncate, int64_t ckpt_n) {
+    if (lcp == cached || truncate) {
         return lcp;
     }
     if (ckpt_n > 0 && (size_t) ckpt_n <= lcp) {
@@ -969,7 +975,7 @@ bool server_prompt_cache::save_disk(
 
     // If a usable entry already holds this prompt, retain it without rewriting the SSD.
     // An entry with the same tokens always qualifies; a longer entry only when the
-    // target can truncate its tail in place (dense KV).
+    // target can truncate its tail in place.
     for (auto it = disk_states.begin(); it != disk_states.end();) {
         if (!it->usable) {
             ++it;
@@ -978,7 +984,7 @@ bool server_prompt_cache::save_disk(
 
         const int lcp = it->tokens.get_common_prefix(prompt.tokens);
         const bool exact_tokens = lcp == (int) prompt.tokens.size() && it->tokens.size() == prompt.tokens.size();
-        const bool can_touch = exact_tokens || (partial_seq_rm && lcp == (int) prompt.tokens.size());
+        const bool can_touch = exact_tokens || (can_truncate(it->tokens.size()) && lcp == (int) prompt.tokens.size());
         if (!can_touch) {
             ++it;
             continue;
@@ -1287,9 +1293,9 @@ bool server_prompt_cache::save_disk(
     bool reclaim_ok = true;
 
     // With dense KV a longer entry supersedes shorter prefixes (their state is a
-    // truncation of the new one). Recurrent/hybrid entries are exact-boundary states,
-    // so shorter boundaries stay independently useful.
-    if (partial_seq_rm) {
+    // truncation of the new one). Recurrent/hybrid entries and those longer than a sliding
+    // window are exact-boundary states, so shorter boundaries stay independently useful.
+    if (can_truncate(prompt.tokens.size())) {
         for (auto it = disk_states.begin(); it != new_entry;) {
             const int lcp = it->tokens.get_common_prefix(prompt.tokens);
             if (lcp == (int) it->tokens.size()) {
@@ -1345,7 +1351,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(
     for (auto it = states.begin(); it != states.end(); ++it) {
         const size_t lcp = it->prompt.tokens.get_common_prefix(prompt.tokens);
         const bool covered = lcp == prompt.tokens.size() &&
-            (partial_seq_rm || it->prompt.tokens.size() == prompt.tokens.size());
+            (can_truncate(it->prompt.tokens.size()) || it->prompt.tokens.size() == prompt.tokens.size());
 
         if (covered && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
@@ -1369,9 +1375,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(
     }
 
     // remove any cached prompts that are fully contained in the current prompt; with
-    // recurrent/hybrid state a shorter boundary is not a truncation of the new one, so
-    // it is kept
-    if (partial_seq_rm) {
+    // recurrent/hybrid state or a sliding window a shorter boundary is not a truncation of
+    // the new one, so it is kept
+    if (can_truncate(prompt.tokens.size())) {
         for (auto it = states.begin(); it != states.end();) {
             const size_t len = it->prompt.tokens.get_common_prefix(prompt.tokens);
 
@@ -1571,8 +1577,8 @@ bool server_prompt_cache::load_disk(
         }
     }
     // a divergence inside the entry needs a rollback point; without one the slot would
-    // hold a recurrent state it can neither truncate nor use
-    if (!partial_seq_rm && lcp < n_tokens_expected && n_ckpt_restored == 0) {
+    // hold a state it can neither truncate nor use
+    if (!can_truncate(n_tokens_expected) && lcp < n_tokens_expected && n_ckpt_restored == 0) {
         SRV_ERR("prompt cache disk load failed: entry=%" PRIu64 " reason=no-readable-checkpoint lcp=%zu tokens=%zu\n",
                 entry_id, lcp, n_tokens_expected);
         return reject_entry("unreadable-checkpoints");
@@ -1742,20 +1748,27 @@ void server_prompt_cache::log_disk_state() const {
             disk_owned_path.c_str());
 }
 
+size_t server_prompt_cache::slot_eff_tokens(const server_prompt & prompt, size_t lcp, llama_pos pos_min) const {
+    // the same rule as server_prompt::get_reuse
+    if (partial_seq_rm && n_swa > 0 && lcp > 0 && pos_min >= 0 && pos_min < prompt.tokens.pos_next(lcp) - n_swa + 2) {
+        return lcp;
+    }
+    return server_prompt_cache_eff_tokens(prompt.tokens.size(), lcp, can_truncate(prompt.tokens.size()),
+                                          server_prompt_cache_ckpt_at_or_below(prompt.checkpoints, lcp));
+}
+
 bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new,
-                                     const std::vector<common_adapter_lora_info> & lora_new) const {
+                                     const std::vector<common_adapter_lora_info> & lora_new, llama_pos pos_min) const {
     const bool   is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
     const size_t lcp_base = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
-    const size_t eff_base = is_empty ? 0 :
-        server_prompt_cache_eff_tokens(prompt.tokens.size(), lcp_base, partial_seq_rm,
-                                       server_prompt_cache_ckpt_at_or_below(prompt.checkpoints, lcp_base));
+    const size_t eff_base = is_empty ? 0 : slot_eff_tokens(prompt, lcp_base, pos_min);
 
     for (const auto & st : states) {
         if (lora_should_clear_cache(st.prompt.lora, lora_new)) {
             continue;
         }
         const size_t lcp_cur = st.prompt.tokens.get_common_prefix(tokens_new);
-        const size_t eff_cur = server_prompt_cache_eff_tokens(st.prompt.tokens.size(), lcp_cur, partial_seq_rm,
+        const size_t eff_cur = server_prompt_cache_eff_tokens(st.prompt.tokens.size(), lcp_cur, can_truncate(st.prompt.tokens.size()),
                                                               server_prompt_cache_ckpt_at_or_below(st.prompt.checkpoints, lcp_cur));
         if (float(eff_cur) / std::max<size_t>(1, st.prompt.tokens.size()) >= 0.25f && eff_cur > eff_base) {
             return true;
@@ -1770,7 +1783,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
             continue;
         }
         const size_t lcp_cur = st.tokens.get_common_prefix(tokens_new);
-        const size_t eff_cur = server_prompt_cache_eff_tokens(st.tokens.size(), lcp_cur, partial_seq_rm, st.ckpt_at_or_below(lcp_cur));
+        const size_t eff_cur = server_prompt_cache_eff_tokens(st.tokens.size(), lcp_cur, can_truncate(st.tokens.size()), st.ckpt_at_or_below(lcp_cur));
         if (eff_cur > 0 && eff_cur >= eff_base + disk_min_gain) {
             return true;
         }
@@ -1801,8 +1814,7 @@ bool server_prompt_cache::load(
     const bool   is_empty  = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
     const size_t lcp_base  = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
     const size_t eff_base  = is_empty ? 0 :
-        server_prompt_cache_eff_tokens(prompt.tokens.size(), lcp_base, partial_seq_rm,
-                                       server_prompt_cache_ckpt_at_or_below(prompt.checkpoints, lcp_base));
+        slot_eff_tokens(prompt, lcp_base, n_swa > 0 ? llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot) : -1);
 
     // Candidates are ranked by eff tokens alone: a slot switch first saves the slot's own
     // state to the cache, so nothing is lost by taking the entry that keeps the most of
@@ -1825,7 +1837,7 @@ bool server_prompt_cache::load(
         }
 
         const size_t lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
-        const size_t eff_cur = server_prompt_cache_eff_tokens(it->prompt.tokens.size(), lcp_cur, partial_seq_rm,
+        const size_t eff_cur = server_prompt_cache_eff_tokens(it->prompt.tokens.size(), lcp_cur, can_truncate(it->prompt.tokens.size()),
                                                               server_prompt_cache_ckpt_at_or_below(it->prompt.checkpoints, lcp_cur));
 
         const float f_keep_cur = float(eff_cur) / std::max<size_t>(1, it->prompt.tokens.size());
@@ -1868,7 +1880,7 @@ bool server_prompt_cache::load(
 
         const size_t  lcp_cur = it->tokens.get_common_prefix(tokens_new);
         const int64_t ckpt_n  = it->ckpt_at_or_below(lcp_cur);
-        const size_t  eff_cur = server_prompt_cache_eff_tokens(it->tokens.size(), lcp_cur, partial_seq_rm, ckpt_n);
+        const size_t  eff_cur = server_prompt_cache_eff_tokens(it->tokens.size(), lcp_cur, can_truncate(it->tokens.size()), ckpt_n);
 
         if (eff_cur == 0) {
             if (lcp_cur >= disk_min_gain) {
@@ -2143,9 +2155,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
             if (f_keep < 0.5f) {
                 update_cache = true;
-            } else if (prompt_cache && prompt_cache->disk_enabled() && !prompt_cache->partial_seq_rm) {
-                // The slot keeps most of its tokens, but recurrent/hybrid memory can only keep
-                // what lies before a checkpoint. When the request diverges well past the newest
+            } else if (prompt_cache && prompt_cache->disk_enabled() && !prompt_cache->can_truncate_any()) {
+                // The slot keeps most of its tokens, but recurrent/hybrid memory and a sliding window that
+                // moved on can only keep what lies before a checkpoint. When the request diverges well past the newest
                 // usable one (an agent rewrote or compacted older history, a different
                 // conversation shares the system prompt), the slot would re-prefill from there,
                 // or from scratch - a cache entry may do much better.
@@ -2153,12 +2165,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 const size_t lcp_len = tokens.get_common_prefix(task.tokens);
 
                 if (lcp_len < tokens.size()) {
-                    int64_t ckpt_n = 0;
-                    for (const auto & ck : ret->prompt->checkpoints) {
-                        if (ck.n_tokens > ckpt_n && (size_t) ck.n_tokens <= lcp_len) {
-                            ckpt_n = ck.n_tokens;
-                        }
-                    }
+                    const int64_t ckpt_n = prompt_cache->slot_eff_tokens(*ret->prompt, lcp_len, ret->pos_min);
 
                     if (lcp_len >= (size_t) ckpt_n + prompt_cache->disk_min_gain) {
                         // sharing nothing past the first user message means this is another
@@ -2204,7 +2211,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // [RDNA-FAST] vanilla 82dd97047 (#28992): the checks above only tell if the slot's state is worth saving or the
     // request diverges from it; the cache can still hold a better start (e.g. a longer version of the conversation the
     // slot holds a prefix of), so ask it and probe (restore without saving the slot) when it does
-    if (cacheable && !update_cache && !probe_cache && prompt_cache->has_better(*ret->prompt, task.tokens, lora)) {
+    if (cacheable && !update_cache && !probe_cache && prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->pos_min)) {
         SLT_INF(*ret, "%s", "the prompt cache holds a better start - looking for it\n");
         probe_cache = true;
     }

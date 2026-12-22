@@ -1240,7 +1240,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             tail = std::max<llama_pos>(0, pos_end - window);
             for (const llama_pos p : pos_saved) {
                 if (p >= 0 && p < tail) {
-                    wins.push_back(std::max<llama_pos>(0, p - window));
+                    // the window itself: what a draft right after p looks back on, no row of the batch before
+                    wins.push_back(std::max<llama_pos>(0, p - window + 1));
                     wins.push_back(p);
                 }
             }

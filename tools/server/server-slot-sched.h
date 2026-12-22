@@ -228,6 +228,26 @@ struct server_prompt_cache {
     // a checkpoint at or before the divergence point.
     bool partial_seq_rm = false;
 
+    // [TAG_CACHE_SWA] the target's sliding window, 0 without one (or with --swa-full). The memory lets any range be
+    // removed, but its sliding-window layers hold the last n_swa positions only: a longer state cut back to an earlier
+    // point misses the positions before it, and the slot would process the whole prompt again. So such an entry is
+    // used like a recurrent one: at its exact boundary or through a checkpoint.
+    int32_t n_swa = 0;
+
+    // whether a state of n_tokens can drop its tail in place
+    bool can_truncate(size_t n_tokens) const {
+        return partial_seq_rm && (n_swa <= 0 || n_tokens <= (size_t) n_swa);
+    }
+
+    // whether states of any length can: then checkpoints and shared prefix entries bring nothing
+    bool can_truncate_any() const {
+        return partial_seq_rm && n_swa <= 0;
+    }
+
+    // tokens of its first `lcp` that a slot holding `prompt` keeps. pos_min: the first position its memory holds
+    // (-1 = not known), a sliding window that still reaches back far enough is cut in place
+    size_t slot_eff_tokens(const server_prompt & prompt, size_t lcp, llama_pos pos_min) const;
+
     // in bytes, 0 = no limit
     size_t limit_size = 0;
 
@@ -319,8 +339,9 @@ struct server_prompt_cache {
 
     // [RDNA-FAST] vanilla 82dd97047 (#28992): true when a RAM or disk entry is a better start for tokens_new than
     // `prompt` by the rules of load() (no side effects: the disk files are checked only by the load)
+    // pos_min: see slot_eff_tokens
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new,
-                    const std::vector<common_adapter_lora_info> & lora_new) const;
+                    const std::vector<common_adapter_lora_info> & lora_new, llama_pos pos_min = -1) const;
 
     // restore the most useful entry (RAM or disk) for tokens_new into the slot, if any is
     // better than what the slot already holds. lora_new: the lora config of the new prompt, the states made with
@@ -381,6 +402,8 @@ struct server_slot_info {
     int64_t t_last_used = -1;
 
     const server_prompt * prompt = nullptr;
+
+    llama_pos pos_min = -1; // the first position the slot's memory holds, -1 = not known
 };
 
 struct server_slot_plan {

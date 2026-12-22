@@ -16541,8 +16541,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // ROCmFPX: Muse Glimmer 1.5's matrices (Q4_K: FFN up/gate, down, attention output) at the widths of DFlash's check
     // pass: up to 8 columns run the half few-row WMMA kernel, 9-16 the full one ([TAG_MMQ_FEW_WMMA_MUL24], 2026-12-19);
     // the attention query (4096 rows) and 2048 rows around the 32-row tile threshold ([TAG_MMQ_FEW_WMMA_NMT])
+    // and the widths of an agent's tool steps (32-384 tokens), for the crossover from MMQ to the WMMA GEMM
     for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{19968, 6656}, {6656, 19968}, {6656, 4096}, {4096, 6656}, {2048, 6656}}) {
-        for (int64_t n : {8, 16}) {
+        for (int64_t n : {8, 16, 32, 64, 128, 192, 256, 384}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
         }
     }
