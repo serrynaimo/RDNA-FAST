@@ -34,6 +34,7 @@ llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
   -ctk q4_0 -ctv q4_0 -b 2048 -ub 1024 ^
   --spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-n-ubatch 256 ^
+  --spec-draft-sampling probabilistic ^
   --ctx-checkpoints 8 --checkpoint-min-step 2048 ^
   --cache-ram 0 --cache-disk D:\llama-cache --cache-disk-limit 65536 --cache-disk-checkpoints 4 ^
   --temp 1 --top-p 0.95 --top-k 64 --min-p 0 ^
@@ -51,10 +52,14 @@ card, the command keeps 128k of context with 4-bit KV and processes prompts 1,02
 and `--spec-draft-n-ubatch 256` keeps the drafter's own working memory small. Prompts lose about a sixth of their
 speed for it.
 
+`--spec-draft-sampling probabilistic` makes the drafter sample at the request's temperature, as Glimmer does, and Glimmer
+checks the draft by rejection sampling, which keeps the distribution of its answers. At temperature 1 answers come about
+9% faster than with a drafter that always offers its likeliest token.
+
 ## Speed
 
 RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, 19 December 2026 (build 14156, the code of v1.2.9). One run of
-each request, reasoning effort low.
+each request, reasoning effort low, before `--spec-draft-sampling probabilistic` joined the command.
 
 | | The command above | Without the drafter |
 | --- | ---: | ---: |
@@ -78,6 +83,15 @@ With an 80k and a 20k-token conversation in the context at once, the VRAM stayed
 Against LM Studio on the same file and settings, the two-agent session of the README's [Speed](../../README.md#speed)
 section takes 95 s against 136 s, and a code edit runs at 259.5 t/s against 37.1.
 
+What sampled drafts add at temperature 1, on 24 December 2026 (v1.2.11, `-c 196608`), 14 prompts with four seeds each:
+
+| | Sampled drafts | Likeliest-token drafts |
+| --- | ---: | ---: |
+| Agent turns with tools, after 12k-21k tokens | 60 t/s | 55 t/s |
+| Code | 103 t/s | 100 t/s |
+| Code edits | 171 t/s | 131 t/s |
+| Prose | 57 t/s | 55 t/s |
+
 ## 24 GB cards and up
 
 With 24 GB (RX 7900 XTX, Radeon PRO W7800, Radeon AI PRO R9700) the drafter fits beside 192k of context and full-speed
@@ -100,6 +114,8 @@ That needs about 20 GB. Not measured on a 24 GB card yet.
   time at q8_0, and at q4_0 facts at 37% of an 80k-token prompt and 70% of a 20k-token one.
 - **The drafter is right most on code and copies.** Glimmer accepted 32-41% of the drafted tokens in code, 80% in an
   edit and 6-19% in prose. N-gram drafting on top (`--spec-type draft-dflash,ngram-map-k4v`) changed little.
+- **At temperature 1 the drafter should sample too.** Glimmer then accepts more of each draft: 4.2 tokens per pass
+  instead of 3.8, in the same 50 ms. Stopping unsure drafts early (`--spec-draft-p-min 0.3`) brought no clear gain.
 - **It always thinks a little.** At `low` a short answer still reasons for up to 50 tokens; at the default `xhigh` a
   one-word question took 230-420. `--reasoning-budget` has no effect on this model yet: our chat parser for its
   format does not mark where the reasoning ends.
