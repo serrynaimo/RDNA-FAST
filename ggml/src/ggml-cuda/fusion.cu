@@ -4204,16 +4204,6 @@ if (ggml_cuda_mmb_res16()) {   // 16-bit residual stream: force producer and con
 }
 
 
-    auto add_alloc_deps = [&](int start, int last_node) {
-        for (int k = start; k < last_node; ++k) {
-            params->add_alloc_dep(params->user_data, cgraph->nodes[k], cgraph->nodes[last_node]);
-            for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                if (cgraph->nodes[k]->src[j]) {
-                    params->add_alloc_dep(params->user_data, cgraph->nodes[k]->src[j], cgraph->nodes[last_node]);
-                }
-            }
-        }
-    };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         // The gate and up outputs are not kept: the fused kernel never writes them, so the GLU output may reuse them in place.
