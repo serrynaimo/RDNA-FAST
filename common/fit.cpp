@@ -372,10 +372,10 @@ static void common_params_fit_impl(
 
             dmds_t measured;
             try {
-                // a paired context is created with the context of the main model as its ctx_other, and the context of some
+                // the server creates a draft context with the context of the main model as its ctx_other, and the context of some
                 // draft models (e.g. DFlash) cannot be created without it: the main model stays loaded for this measurement
                 common_fit_loaded loaded_main;
-                if (extra->shares_compute) {
+                if (!extra->shares_model) {
                     std::vector<ggml_backend_dev_t> devs_main;
                     uint32_t ngl_main = 0;
                     uint32_t nsk_main = 0;
