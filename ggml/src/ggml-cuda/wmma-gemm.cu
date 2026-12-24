@@ -484,8 +484,23 @@ static int64_t wmma_gemm_chunk_rows(const int device, const int64_t M, const int
     return std::min<int64_t>(N, std::max<int64_t>(256, budget / f16_row / 256 * 256));
 }
 
+// nc weight rows from row n0 to f16, times the optional weight scale of the tensor (NVFP4)
+static void wmma_gemm_unpack(const ggml_tensor * src0, const ggml_tensor * x_scale, half * w16, const int64_t n0, const int64_t nc,
+                             cudaStream_t stream) {
+    const char *  x = (const char *) src0->data + n0*src0->nb[1];
+    const int64_t k = nc*src0->ne[0];
+    if (src0->type == GGML_TYPE_NVFP4) {
+        ggml_cuda_nvfp4_to_fp16_scaled(x, w16, k, x_scale ? (const float *) x_scale->data : nullptr, stream);
+        return;
+    }
+    GGML_ASSERT(!x_scale);
+    const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(src0->type);
+    GGML_ASSERT(to_fp16);
+    to_fp16(x, w16, k, stream);
+}
+
 static void ggml_cuda_mul_mat_fp8_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                                       ggml_tensor * dst) {
+                                       ggml_tensor * dst, const ggml_tensor * x_scale) {
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
@@ -498,8 +513,6 @@ static void ggml_cuda_mul_mat_fp8_gemm(ggml_backend_cuda_context & ctx, const gg
 
     // weights: chunks of whole rows, unpacked to f16 (the existing kernels), then to E4M3 with one scale per row
     const int64_t rows = wmma_gemm_chunk_rows(ctx.device, M, N, K, K*(int64_t) (sizeof(half) + 1));
-    const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(src0->type);
-    GGML_ASSERT(to_fp16);
     ggml_cuda_pool_alloc<half>    w16(ctx.pool(), rows*K);
     ggml_cuda_pool_alloc<uint8_t> w8(ctx.pool(), rows*K);
     ggml_cuda_pool_alloc<float>   sb(ctx.pool(), rows);
@@ -507,7 +520,7 @@ static void ggml_cuda_mul_mat_fp8_gemm(ggml_backend_cuda_context & ctx, const gg
     float * dst_d = (float *) dst->data;
     for (int64_t n0 = 0; n0 < N; n0 += rows) {
         const int64_t nc = std::min(rows, N - n0);
-        to_fp16((const char *) src0->data + n0*src0->nb[1], w16.get(), nc*K, stream);
+        wmma_gemm_unpack(src0, x_scale, w16.get(), n0, nc, stream);
         fp8_e4m3_quantize_rows_cuda(w16.get(), w8.get(), sb.get(), nc, K, stream);
         // the chunk's columns straight into dst (row stride N). ROCMFPX_FP8_GEMM_TILE: 0 = 128 x 128 tiles in 8 waves of
         // 64 x 32 (the default), 1 = in 4 waves of 64 x 64. gfx1201 VGPRs per lane (compiler report): 0 fits, 1 takes
@@ -570,6 +583,9 @@ bool ggml_cuda_should_use_wmma_gemm(const ggml_tensor * src0, const ggml_tensor 
         case GGML_TYPE_Q3_0_ROCMFPX:
         case GGML_TYPE_Q5_0_ROCMFPX:
         case GGML_TYPE_Q7_0_ROCMFPX:
+        // [TAG_WMMA_GEMM_NVFP4] with its own unpack ([TAG_NVFP4_UNPACK]), against int8 MMQ, RX 7900 XT 2026-12-24 at 1024
+        // rows: 6656 x 19968 at 4.47 ms (Q4_K 4.55), 4096 x 6656 at 0.92 ms (Q4_K 0.99); MMQ took 1.36-1.42x the Q4_K time
+        case GGML_TYPE_NVFP4:
             break;
         default:
             return false;
@@ -592,7 +608,7 @@ bool ggml_cuda_should_use_wmma_gemm(const ggml_tensor * src0, const ggml_tensor 
 
 // the f16 path into dst_d (M x N, row major); fp8_emu as ROCMFPX_WMMA_GEMM_FP8_EMU
 static void wmma_gemm_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, float * dst_d,
-                          const int fp8_emu) {
+                          const int fp8_emu, const ggml_tensor * x_scale) {
     const int64_t K = src0->ne[0];   // input width
     const int64_t N = src0->ne[1];   // weight rows = output width
     const int64_t M = src1->ne[1];   // tokens
@@ -616,8 +632,6 @@ static void wmma_gemm_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     // Reading the FP4 codes inside the GEMM instead (2026-10-23) was bit-exact but slower, 14-49 vs 54-67 TFLOPS:
     // every block of activation rows decodes its weight tiles again (8-22x the unpacks), where this unpacks once.
     const int64_t rows = wmma_gemm_chunk_rows(ctx.device, M, N, K, K*(int64_t) sizeof(half));
-    const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(src0->type);
-    GGML_ASSERT(to_fp16);
     ggml_cuda_pool_alloc<half> w16(ctx.pool(), rows*K);
 
     // a chunk's output columns are not contiguous in dst: compute them into a temporary and copy them across
@@ -628,7 +642,7 @@ static void wmma_gemm_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 
     for (int64_t n0 = 0; n0 < N; n0 += rows) {
         const int64_t nc = std::min(rows, N - n0);
-        to_fp16((const char *) src0->data + n0*src0->nb[1], w16.get(), nc*K, stream);
+        wmma_gemm_unpack(src0, x_scale, w16.get(), n0, nc, stream);
         if (fp8_emu & 1) {
             fp8_e4m3_emulate_rows_cuda(w16.get(), nullptr, nc, K, stream);
         }
@@ -647,7 +661,8 @@ static void wmma_gemm_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 // ROCMFPX_FP8_GEMM_CHECK=N (with ROCMFPX_FP8_GEMM=1, RDNA3 only: needs the f16 library): the first N products also run
 // through the emulation (ROCMFPX_WMMA_GEMM_FP8_EMU=3) on the same inputs, and the log gets the difference. End-to-end
 // numbers cannot show it: an f32 rounding difference moves some activations across an E4M3 boundary in the next layer.
-static void fp8_gemm_check(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+static void fp8_gemm_check(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+                           const ggml_tensor * x_scale) {
     static const int max_checks = wmma_gemm_env("ROCMFPX_FP8_GEMM_CHECK", 0);
     static int n_checked = 0;
     if (n_checked >= max_checks) {
@@ -657,7 +672,7 @@ static void fp8_gemm_check(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
     ggml_cuda_pool_alloc<float> ref(ctx.pool(), M*N);
-    wmma_gemm_f16(ctx, src0, src1, ref.get(), 3);
+    wmma_gemm_f16(ctx, src0, src1, ref.get(), 3, x_scale);
     std::vector<float> h_out(M*N), h_ref(M*N);
     CUDA_CHECK(cudaMemcpyAsync(h_out.data(), dst->data, M*N*sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
     CUDA_CHECK(cudaMemcpyAsync(h_ref.data(), ref.get(), M*N*sizeof(float), cudaMemcpyDeviceToHost, ctx.stream()));
@@ -675,15 +690,16 @@ static void fp8_gemm_check(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         r2 > 0.0 ? std::sqrt(d2/r2) : 0.0, dmax, rmax);
 }
 
-void ggml_cuda_mul_mat_wmma_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+void ggml_cuda_mul_mat_wmma_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_tensor * x_scale) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (fp8_gemm_on(cc)) {
-        ggml_cuda_mul_mat_fp8_gemm(ctx, src0, src1, dst);
+        ggml_cuda_mul_mat_fp8_gemm(ctx, src0, src1, dst, x_scale);
         if (GGML_CUDA_CC_IS_RDNA3(cc)) {
-            fp8_gemm_check(ctx, src0, src1, dst);
+            fp8_gemm_check(ctx, src0, src1, dst, x_scale);
         }
         return;
     }
     static const int fp8_emu = wmma_gemm_env("ROCMFPX_WMMA_GEMM_FP8_EMU", 0);
-    wmma_gemm_f16(ctx, src0, src1, (float *) dst->data, fp8_emu);
+    wmma_gemm_f16(ctx, src0, src1, (float *) dst->data, fp8_emu, x_scale);
 }

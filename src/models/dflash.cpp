@@ -1539,7 +1539,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             ? build_attn(inp_attn_iswa, wo, wo_b, wo_s, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
             : build_attn(inp_attn,      wo, wo_b, wo_s, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
         if (layer.wqkv_gate) {
-            ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, noise_norm));
+            ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, noise_norm, layer.wqkv_gate_s));
             cur  = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
             gate = ggml_reshape_3d(ctx0, gate, 1, n_head, n_tokens);
             cur  = ggml_mul(ctx0, cur, gate);

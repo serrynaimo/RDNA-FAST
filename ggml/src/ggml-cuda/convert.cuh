@@ -16,6 +16,9 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
 
 to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type);
 
+// k values of NVFP4 rows to f16 (16 byte aligned), times the scalar weight scale of the tensor if scale (on the device) is not null
+void ggml_cuda_nvfp4_to_fp16_scaled(const void * x, half * y, int64_t k, const float * scale, cudaStream_t stream);
+
 // TODO more general support for non-contiguous inputs
 
 template<typename T>

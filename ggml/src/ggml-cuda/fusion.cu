@@ -308,6 +308,16 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_q;
 }
 
+// [TAG_NVFP4_SCALE_FUSION] the checks of ggml_cuda_mul_mat before it picks a kernel for a dense NVFP4 matrix
+static bool ggml_cuda_fuses_nvfp4_scale(const ggml_tensor * mm) {
+    const ggml_tensor * src0 = mm->src[0];
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                                   ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
+                                   src0->view_src;
+    return src0->type == GGML_TYPE_NVFP4 && mm->src[1]->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 && !bad_padding_clear &&
+           ggml_get_op_params_i32(mm, 1) == GGML_HINT_NONE;
+}
+
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     // ROCmFPX: on HIP this fusion measured 3-7% slower MTP verify decode on gfx1151 (Qwen3.8-Flash-Next,
     // 2026-10-11) than the fork's own MoE merge path, so it is opt-in there: GGML_CUDA_SHARED_EXPERT_FUSION=1
@@ -3759,6 +3769,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_mul_mat_vec = true;
                 fused_node_count  = n_ops;
                 break;
+            }
+
+            // ROCmFPX [TAG_NVFP4_SCALE_FUSION] the few-column kernel (draft checks) and the WMMA GEMM (prompts) apply the weight
+            // scale of a dense NVFP4 matrix themselves; the same choice as in ggml_cuda_mul_mat
+            if (op == GGML_OP_MUL_MAT && !with_bias && ggml_cuda_fuses_nvfp4_scale(mm_node)) {
+                const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+                if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc)) {
+                    ggml_cuda_mul_mat_q_few(*cuda_ctx, src0, src1, nullptr, out_node, scale);
+                    return 1;
+                }
+                if (!ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !ggml_cuda_mmb_supported_mm(src0, src1, mm_node) &&
+                        ggml_cuda_should_use_wmma_gemm(src0, src1, out_node, cc)) {
+                    ggml_cuda_mul_mat_wmma_gemm(*cuda_ctx, src0, src1, out_node, scale);
+                    return 1;
+                }
             }
         }
         if (fused_mul_mat_vec) {

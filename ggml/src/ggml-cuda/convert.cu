@@ -492,6 +492,46 @@ static void dequantize_row_nvfp4_cuda(
     const int nb = k / QK_NVFP4;
     dequantize_block_nvfp4<<<(nb + 7)/8, dim3(32, 8), 0, stream>>>(vx, y, k);
 }
+
+// twice the E2M1 value of a code, as kvalues_fp4: a constant shifted by the magnitude instead of a table load
+static __device__ __forceinline__ float ggml_cuda_e2m1x2(const uint32_t code) {
+    const float v = float((uint32_t) (0xC8643210u >> (4*(code & 7))) & 0x0F);
+    return code & 8 ? -v : v;
+}
+
+// [TAG_NVFP4_UNPACK] The same to f16 for the WMMA GEMM, optionally times the weight scale of the tensor (rounded once): a thread
+// per 8 consecutive values, the low or the high nibbles of the 8 code bytes of 16 values, written with one 16 byte store.
+static __global__ void dequantize_block_nvfp4_fp16(const block_nvfp4 * __restrict__ x, half * __restrict__ y,
+        const float * __restrict__ scale, const int64_t nb) {
+    constexpr int nt = QK_NVFP4/8; // threads per block of 64 values
+    const int64_t i  = (int64_t) blockIdx.x*(blockDim.x/nt) + threadIdx.x/nt;
+    if (i >= nb) {
+        return;
+    }
+    const int   sub   = threadIdx.x % nt / 2;
+    const int   shift = 4*(threadIdx.x % 2);
+    const float d     = ggml_cuda_ue4m3_to_fp32(x[i].d[sub])*(scale ? *scale : 1.0f);
+
+    int4 out;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t q = *((const uint32_t *) x[i].qs + 2*sub + j) >> shift;
+        const half2 v[2] = {
+            make_half2(d*ggml_cuda_e2m1x2( q        & 0x0F), d*ggml_cuda_e2m1x2((q >>  8) & 0x0F)),
+            make_half2(d*ggml_cuda_e2m1x2((q >> 16) & 0x0F), d*ggml_cuda_e2m1x2((q >> 24) & 0x0F)),
+        };
+        memcpy((int *) &out + 2*j, v, sizeof(v));
+    }
+    *((int4 *) y + i*(QK_NVFP4/8) + threadIdx.x % nt) = out;
+}
+
+void ggml_cuda_nvfp4_to_fp16_scaled(const void * x, half * y, const int64_t k, const float * scale, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_NVFP4 == 0);
+    GGML_ASSERT((uintptr_t) y % 16 == 0);
+    const int64_t nb = k / QK_NVFP4;
+    dequantize_block_nvfp4_fp16<<<(nb + 31)/32, 256, 0, stream>>>((const block_nvfp4 *) x, y, scale, nb);
+}
+
 // ============================================================
 // TurboQuant GPU bulk dequantize kernels (with FWHT)
 // ============================================================

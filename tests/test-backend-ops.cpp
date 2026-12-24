@@ -14564,6 +14564,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4099, 7, 4096, {1, 1}, {1, 1}));
     }
+    // [TAG_FEW_NVFP4] the f16 WMMA kernel for NVFP4 weights: a part of 16 columns, 1, 2 and 4 groups of 16 columns and mixes of
+    // them, the version for big matrices (6170 rows), 33 blocks of 64 values for 4 warps (K 2112), broadcast, src1 in [0, 1], and
+    // a prompt batch on the WMMA GEMM ([TAG_WMMA_GEMM_NVFP4])
+    for (int64_t n : {2, 3, 5, 8, 9, 16, 17, 40, 64, 119}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1000, n, 2304, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 6170, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 6170, n, 2112, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,   64, 13, 4608, {3, 2}, {2, 2}));
+    test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1024, 600, 2304, {1, 1}, {1, 1}));
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
@@ -16197,6 +16208,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [TAG_NVFP4_SCALE_FUSION] the scalar weight scale of a dense NVFP4 matrix in its f16 WMMA kernel (from 4 columns
+    // on, K >= 2048) and in the WMMA GEMM (512 columns), alone and as the gate and up of a GLU
+    for (int64_t m_batch : { 1, 2, 5, 8, 9, 16, 24, 512 }) {
+        for (bool with_gate : { false, true }) {
+            for (bool with_bias : { false, true }) {
+                test_cases.emplace_back(new test_mul_mat_vec_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, m_batch, 256, 2048,
+                    false, 1, 1, false, with_bias, with_gate, true, {1, 1}));
+            }
+        }
+    }
+
     // [TAG_REL_TABLE_SUB] the fused small-K product minus a value per row: Inkling's shapes (decode, a few tokens, a
     // prompt), without the RESHAPE, K 32, and K 8 (not taken: the unfused ops)
     for (int64_t t : { 1, 7, 512 }) {
@@ -16545,6 +16567,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{19968, 6656}, {6656, 19968}, {6656, 4096}, {4096, 6656}, {2048, 6656}}) {
         for (int64_t n : {8, 16, 32, 64, 128, 192, 256, 384}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+    // the same shapes as NVFP4 (Meta's NVFP4 version of the model): all column counts of [TAG_FEW_NVFP4]
+    // and the prompt batches; the output layer (202048 rows) is the one that does not repeat out of the Infinity Cache
+    for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{19968, 6656}, {6656, 19968}, {4096, 6656}, {202048, 6656}, {256, 6656}}) {
+        for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_NVFP4}) {
+            for (int64_t n : {1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 32, 64, 128, 192, 256, 384, 1024}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+            }
         }
     }
     // ROCmFPX: the MMQ "fallback" kernels (weight rows not a multiple of the 64-row tile: 17400 rows) of the types whose

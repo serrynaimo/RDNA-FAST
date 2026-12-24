@@ -1,4 +1,5 @@
 #include "mmq-few.cuh"
+#include "few-nvfp4.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
@@ -1346,7 +1347,15 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
     }
 }
 
-void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_tensor * x_scale) {
+    if (src0->type == GGML_TYPE_NVFP4) { // [TAG_FEW_NVFP4]
+        GGML_ASSERT(!ids);
+        ggml_cuda_mul_mat_few_nvfp4(ctx, src0, src1, dst, x_scale);
+        return;
+    }
+    GGML_ASSERT(!x_scale);
+
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
@@ -1467,6 +1476,9 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
+    if (src0->type == GGML_TYPE_NVFP4) { // [TAG_FEW_NVFP4]
+        return !ids && ggml_cuda_few_nvfp4_supported(src0, src1, cc);
+    }
     const int64_t ncols     = ids ? ids->ne[1] : src1->ne[1];
     const int     min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr);
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
@@ -1498,8 +1510,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
 
 #else // !defined(GGML_USE_MUSA)
 
-void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
-    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
+void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_tensor * x_scale) {
+    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst, x_scale);
     GGML_ABORT("few-row MMQ is not supported on MUSA");
 }
 
