@@ -117,8 +117,10 @@ That needs about 20 GB. Not measured on a 24 GB card yet.
 - **At temperature 1 the drafter should sample too.** Glimmer then accepts more of each draft: 4.2 tokens per pass
   instead of 3.8, in the same 50 ms. Stopping unsure drafts early (`--spec-draft-p-min 0.3`) brought no clear gain.
 - **It always thinks a little.** At `low` a short answer still reasons for up to 50 tokens; at the default `xhigh` a
-  one-word question took 230-420. `--reasoning-budget` has no effect on this model yet: our chat parser for its
-  format does not mark where the reasoning ends.
+  one-word question took 230-420.
+- **A reasoning budget works from v1.2.12 on.** A multiplication that takes 3,000-3,800 reasoning tokens at `xhigh`
+  stopped at about 500 with `--reasoning-budget 512`, and the answer was still complete. Earlier versions ignore the
+  budget on this model.
 - **Two slots, vision and the SSD cache work as for Qwen4.** Images on one slot while the other holds a long text
   conversation, both at once, colours read in the right order, with and without the drafter; conversations come back
   from the SSD after a restart.
