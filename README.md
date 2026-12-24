@@ -107,13 +107,13 @@ With Swift Qwen4 35B-A3B, an MoE with the fastest long prompts here, the same
 session takes 52 s against LM Studio's 114 s:
 [chart and numbers](docs/models/qwen4-35b-a3b.md#against-lm-studio).
 
-**Which file.** We recommend Meta's own 4-bit file,
-`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB). Meta trained the model for
-4-bit weights and stores them exactly as Q4_K, with a 2.0% average accuracy loss
-against the BF16 model in Meta's numbers; requantizing it would re-round the
-trained values. It is smaller than the generic Q4_K_M (19.2 GB). With the vision
-projector on the CPU, the model, Meta's drafter and 128k tokens of context stay
-in VRAM, 18.0 GB in all.
+**Which file.** From v1.2.13 on we recommend Meta's NVFP4 weights,
+`Muse-Glimmer-1.5-30B-NVFP4.gguf` (17.6 GB). Meta trained the model for 4-bit
+weights, with a 1.3% average accuracy loss against the BF16 model for NVFP4 and
+2.0% for the INT4 file of the comparison above, in Meta's numbers. NVFP4 takes
+the same VRAM and answers slightly faster here. With the vision projector on the
+CPU, the model, Meta's drafter and 128k tokens of context stay in VRAM, 18.0 GB
+in all.
 [Details](docs/models/muse-glimmer-1.5.md#what-we-learned)
 
 Decode, 450-token answers at temperature 1, the best answer of each side (LM
@@ -131,7 +131,7 @@ RX 7900 XT and what we learned running it.
 
 | Model | Good for | Download | Context on 20 GB | Answers | |
 |---|---|---:|---:|---:|---|
-| **Muse Glimmer 1.5** Q4_K | Meta's dense 30B for agents and coding, with vision: trained for 4-bit weights, and Meta's drafter triples the speed of code | 19.3 GB with the projector and the drafter | 128k | 38-120 t/s | [Recipe](docs/models/muse-glimmer-1.5.md) |
+| **Muse Glimmer 1.5** NVFP4 | Meta's dense 30B for agents and coding, with vision: trained for 4-bit weights, and Meta's drafter triples the speed of code | 21.2 GB with the projector and the drafter | 128k | 38-120 t/s | [Recipe](docs/models/muse-glimmer-1.5.md) |
 | **Swift Qwen4 35B-A3B** Q4_K_XL | Agent work and long documents: UkisAI's fine-tune of Qwen's 35B MoE, with vision and the fastest long prompts here; thinks about half as much; needs 32 GB of RAM | 65.7 GB with the BF16 n-gram table | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 40-65 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Mistral 5 Nano** IQ3_XXS | Mistral's 95B MoE preview, bigger than the card: sparse attention keeps long prompts near 600 t/s; needs 32 GB of RAM | 40.6 GB | 128k | 45-55 t/s | [Recipe](docs/models/mistral-5-nano.md) |

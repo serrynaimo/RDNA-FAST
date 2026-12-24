@@ -2,23 +2,33 @@
 
 [Meta's Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B): a dense 30B model for agent work
 and coding, with vision. Three of every four layers look back only 2,048 tokens, so long prompts stay fast and a long
-context takes little memory. Meta trained it for 4-bit weights and publishes those weights as a GGUF.
+context takes little memory. Meta trained it for 4-bit weights in two formats, NVFP4 and INT4; this recipe runs NVFP4,
+the more accurate one.
 
-**Needs:** RDNA-FAST [v1.2.9](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.9) or later (the 1.5 vision
-projector) and a 20 GB card. The model, Meta's drafter and 128k tokens of context stay in VRAM, 18.0 GB in all.
+**Needs:** RDNA-FAST [v1.2.13](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.13) or later (earlier versions
+answer nonsense with the NVFP4 file; the INT4 file below runs from
+[v1.2.9](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.9) on) and a 20 GB card. The model, Meta's drafter and
+128k tokens of context stay in VRAM, 18.0 GB in all.
 
 ## Files
 
-- [`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)
-  (15.7 GB), Meta's INT4 weights from quantization-aware distillation, stored exactly as Q4_K. Meta reports a 2.0%
-  average accuracy loss against the BF16 model. Use it as it is: requantizing re-rounds the trained values (Meta: about
-  3% worse perplexity).
+- [`Muse-Glimmer-1.5-30B-NVFP4.gguf`](https://huggingface.co/TizzyT566/Muse-Glimmer-1.5-30B-NVFP4-GGUF-Compatible/blob/main/Muse-Glimmer-1.5-30B-NVFP4.gguf)
+  (17.6 GB), TizzyT566's conversion of
+  [Meta's NVFP4 weights](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) from quantization-aware
+  distillation, with all 417 matrices as Meta trained them. Meta reports a 1.3% average accuracy loss against the BF16
+  model, 2.0% for the INT4 weights. It takes as much VRAM as the INT4 file; the extra 1.9 GB are the token embeddings,
+  which stay in RAM.
 - [`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)
   (1.7 GB), the 1.5 vision projector. The projector of Glimmer 1.0 encodes image positions differently and does not
   fit this model.
 - [`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)
   (1.9 GB), Meta's [DFlash-2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant): five layers
-  trained for 4-bit weights like the model. It uses Glimmer's own output layer.
+  trained for 4-bit weights like the model. It uses Glimmer's own output layer. Meta's NVFP4 drafter ran no faster.
+
+The INT4 weights,
+[`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)
+(15.7 GB), run with the same command. They are stored exactly as Q4_K. Use the file as it is: requantizing re-rounds the
+trained values (Meta: about 3% worse perplexity).
 
 ## Run
 
@@ -27,7 +37,7 @@ set "PATH=C:\TheRock\rocm-10.2\bin;%PATH%"
 set GGML_CUDA_NO_PINNED=1
 set LLAMA_MAX_QUEUED=3
 
-llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf ^
+llama-server -m Muse-Glimmer-1.5-30B-NVFP4.gguf ^
   --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --no-mmproj-offload ^
   -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngld 999 ^
   -dev ROCm0 -ngl 999 -fa on --jinja --load-mode mmap --gpu-keepalive-ms 2000 ^
@@ -58,10 +68,27 @@ checks the draft by rejection sampling, which keeps the distribution of its answ
 
 ## Speed
 
-RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, 19 December 2026 (build 14156, the code of v1.2.9). One run of
+NVFP4 against the INT4 file on 24 December 2026, RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above
+at `-c 196608`, reasoning effort low, 14 prompts at temperature 1:
+
+| | NVFP4 | INT4 Q4_K |
+| --- | ---: | ---: |
+| One round: draft 15 tokens and check them | 48.4 ms | 50.6 ms |
+| Tokens per round | 4.2 | 4.2 |
+| Agent turns with tools, after 12k-21k tokens | 69 t/s | 60 t/s |
+| Code | 106 t/s | 105 t/s |
+| Code edits | 187 t/s | 177 t/s |
+| Prose | 53 t/s | 54 t/s |
+| 20k-token prompt | 1,044 t/s | 1,033 t/s |
+| VRAM after the run | 18.35 GB | 18.28 GB |
+
+28 answers with NVFP4 and 70 with INT4. At temperature 1 the answers differ from run to run, so the time per round is the
+fair comparison.
+
+With the INT4 file on the same PC, 19 December 2026 (build 14156, the code of v1.2.9). One run of
 each request, reasoning effort low, before `--spec-draft-sampling probabilistic` joined the command.
 
-| | The command above | Without the drafter |
+| | With the drafter | Without the drafter |
 | --- | ---: | ---: |
 | Code, 2,300-3,500 tokens | 123 t/s | 38.0 t/s |
 | An edit that copies most of its prompt\* | 238 t/s | 38.0 t/s |
@@ -80,10 +107,10 @@ Without the drafter = n-gram drafting (`--spec-type ngram-map-k4v --spec-draft-n
 
 With an 80k and a 20k-token conversation in the context at once, the VRAM stayed at 18.0 GB.
 
-Against LM Studio on the same file and settings, the two-agent session of the README's [Speed](../../README.md#speed)
+Against LM Studio, both on the INT4 file with the same settings, the two-agent session of the README's [Speed](../../README.md#speed)
 section takes 95 s against 136 s, and a code edit runs at 259.5 t/s against 37.1.
 
-What sampled drafts add at temperature 1, on 24 December 2026 (v1.2.11, `-c 196608`), 14 prompts with four seeds each:
+What sampled drafts add at temperature 1, on 24 December 2026 (v1.2.11, INT4 file, `-c 196608`), 14 prompts with four seeds each:
 
 | | Sampled drafts | Likeliest-token drafts |
 | --- | ---: | ---: |
@@ -106,8 +133,12 @@ That needs about 20 GB. Not measured on a 24 GB card yet.
 
 ## What we learned
 
-- **Meta's own 4-bit file is the one to use.** At 15.7 GB it is the trained model itself, not a rounding of it, and it
-  is smaller than the generic Q4_K_M (19.2 GB), which keeps attention at 8 bits.
+- **Meta's own 4-bit weights are the ones to use.** NVFP4 and INT4 are the trained model itself, not a rounding of it,
+  and both take less VRAM than the generic Q4_K_M (19.2 GB), which keeps attention at 8 bits.
+- **NVFP4 needs no FP4 hardware to be fast.** RDNA3 has no FP4 math, and the usual way around it, 8-bit integers, took
+  1.7-2.1 times as long as Q4_K for a draft check. RDNA-FAST decodes the weights to FP16 without rounding and multiplies
+  them on the matrix cores. The big matrices load their next block while they compute the current one, which is worth
+  10%: a 16-token check takes 31.9 ms, and 34.8 ms with the INT4 file.
 - **Context is cheap.** Only the 13 global layers keep the whole conversation, with two KV heads each: about 3.7 KB a
   token at q4_0 (0.5 GB for 128k), 7 KB at q8_0 (1.4 GB for 192k). The other 39 layers keep 2,048 tokens.
 - **Long context holds up, at 4-bit KV too.** A fact hidden at 21-63% of a 6k, 24k or 48k-token prompt came back every
