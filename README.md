@@ -378,11 +378,11 @@ provider entry of the agent you talk to. [Details](docs/slots.md#request-priorit
 
 `POST /v1/classifier` answers typed `choice`, `noul` (yes/no) and `score`
 questions about a text with calibrated probabilities instead of generated
-text, from an open decision model such as PKU-KCL-Meteor. Start a server
+text, from an open decision model such as Saif 2B r3. Start a server
 with that model and `--classifier-config`, or run it as a child of a router
 (`--models-preset`) next to the big model: one port, one API key, both models.
-On the CPU (`-dev none -ngl 0`) PKU-KCL-Meteor v1.5 2B BF16 answers a yes/no
-question in 0.3 s and a 21-option choice in 0.9 s. Details:
+On the CPU (`-dev none -ngl 0`) Saif 2B r3 BF16 answers a yes/no question in
+0.3 s and a 21-option choice in 0.8 s. Details:
 [docs/classifier.md](docs/classifier.md).
 
 ## Several slots on one GPU
