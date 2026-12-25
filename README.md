@@ -111,9 +111,9 @@ session takes 52 s against LM Studio's 114 s:
 `Muse-Glimmer-1.5-30B-NVFP4.gguf` (17.6 GB). Meta trained the model for 4-bit
 weights, with a 1.3% average accuracy loss against the BF16 model for NVFP4 and
 2.0% for the INT4 file of the comparison above, in Meta's numbers. NVFP4 takes
-the same VRAM and answers slightly faster here. With the vision projector on the
-CPU, the model, Meta's drafter and 128k tokens of context stay in VRAM, 18.0 GB
-in all.
+no more VRAM and answers faster here, about 10% from v1.2.14 on. With the vision
+projector on the CPU, the model, Meta's drafter and 128k tokens of context stay
+in VRAM, less than 18 GB in all.
 [Details](docs/models/muse-glimmer-1.5.md#what-we-learned)
 
 Decode, 450-token answers at temperature 1, the best answer of each side (LM

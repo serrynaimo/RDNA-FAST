@@ -7,8 +7,9 @@ the more accurate one.
 
 **Needs:** RDNA-FAST [v1.2.13](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.13) or later (earlier versions
 answer nonsense with the NVFP4 file; the INT4 file below runs from
-[v1.2.9](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.9) on) and a 20 GB card. The model, Meta's drafter and
-128k tokens of context stay in VRAM, 18.0 GB in all.
+[v1.2.9](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.9) on) and a 20 GB card.
+[v1.2.14](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.14) runs it faster and in 0.4 GB less VRAM. The model,
+Meta's drafter and 128k tokens of context stay in VRAM, less than 18 GB in all.
 
 ## Files
 
@@ -68,22 +69,22 @@ checks the draft by rejection sampling, which keeps the distribution of its answ
 
 ## Speed
 
-NVFP4 against the INT4 file on 24 December 2026, RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above
-at `-c 196608`, reasoning effort low, 14 prompts at temperature 1:
+RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above at `-c 196608`, reasoning effort low, 14 prompts
+at temperature 1. NVFP4 on 25 December 2026, the INT4 file on 24 December (v1.2.13):
 
-| | NVFP4 | INT4 Q4_K |
-| --- | ---: | ---: |
-| One round: draft 15 tokens and check them | 48.4 ms | 50.6 ms |
-| Tokens per round | 4.2 | 4.2 |
-| Agent turns with tools, after 12k-21k tokens | 69 t/s | 60 t/s |
-| Code | 106 t/s | 105 t/s |
-| Code edits | 187 t/s | 177 t/s |
-| Prose | 53 t/s | 54 t/s |
-| 20k-token prompt | 1,044 t/s | 1,033 t/s |
-| VRAM after the run | 18.35 GB | 18.28 GB |
+| | NVFP4, v1.2.14 | NVFP4, v1.2.13 | INT4 Q4_K |
+| --- | ---: | ---: | ---: |
+| One round: draft 15 tokens and check them | 45.5 ms | 48.2 ms | 50.6 ms |
+| Tokens per round | 3.9 | 3.7 | 4.2 |
+| Agent turns with tools, after 12k-21k tokens | 69 t/s | 63 t/s | 60 t/s |
+| Code | 112 t/s | 89 t/s | 105 t/s |
+| Code edits | 181 t/s | 155 t/s | 177 t/s |
+| Prose | 52 t/s | 51 t/s | 54 t/s |
+| 20k-token prompt | 1,184 t/s | 1,038 t/s | 1,033 t/s |
+| VRAM after the run | 17.95 GB | 18.35 GB | 18.28 GB |
 
-28 answers with NVFP4 and 70 with INT4. At temperature 1 the answers differ from run to run, so the time per round is the
-fair comparison.
+14 answers with each NVFP4 version and 70 with INT4. At temperature 1 the answers differ from run to run, so the time per
+round is the fair comparison.
 
 With the INT4 file on the same PC, 19 December 2026 (build 14156, the code of v1.2.9). One run of
 each request, reasoning effort low, before `--spec-draft-sampling probabilistic` joined the command.
@@ -137,8 +138,8 @@ That needs about 20 GB. Not measured on a 24 GB card yet.
   and both take less VRAM than the generic Q4_K_M (19.2 GB), which keeps attention at 8 bits.
 - **NVFP4 needs no FP4 hardware to be fast.** RDNA3 has no FP4 math, and the usual way around it, 8-bit integers, took
   1.7-2.1 times as long as Q4_K for a draft check. RDNA-FAST decodes the weights to FP16 without rounding and multiplies
-  them on the matrix cores. The big matrices load their next block while they compute the current one, which is worth
-  10%: a 16-token check takes 31.9 ms, and 34.8 ms with the INT4 file.
+  them on the matrix cores. From v1.2.14 on it also stores them in VRAM in the order in which the GPU reads them: a
+  16-token check takes 29.6 ms, against 31.7 ms before and 34.8 ms with the INT4 file.
 - **Context is cheap.** Only the 13 global layers keep the whole conversation, with two KV heads each: about 3.7 KB a
   token at q4_0 (0.5 GB for 128k), 7 KB at q8_0 (1.4 GB for 192k). The other 39 layers keep 2,048 tokens.
 - **Long context holds up, at 4-bit KV too.** A fact hidden at 21-63% of a 6k, 24k or 48k-token prompt came back every

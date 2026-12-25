@@ -88,7 +88,7 @@ llama-cli -m model.gguf -sm tensor
 - Mark this configuration as experimental in your tooling: validate output quality before deploying.
 - `--split-mode tensor`is not implemented for all architectures. The following will fail with *"LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '...'"* (names as the error prints them; the list is `llm_arch_supports_sm_tensor` in `src/llama-arch.cpp`):
 
-  `bailingmoe3`, `bitnet`, `clover_moe`, `deepseek2`, `deepseek32`, `dots3note`, `falcon-h1`, `gemma3n`, `glm-dsa`, `glm5-next`, `granitehybrid`, `grok`, `hy_v4`, `jamba`, `kimi-k3`, `kimi-linear`, `mamba`, `mamba2`, `minicpm3`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral4`, `mpt`, `nemotron_h`, `nemotron_h_moe`, `olmo2`, `olmoe`, `plamo2`, `qwen3tts`, `t5`
+  `bailingmoe3`, `bitnet`, `clover_moe`, `deepseek2`, `deepseek32`, `dots3note`, `falcon-h1`, `gemma3n`, `glm-dsa`, `glm-loop`, `glm5-next`, `granitehybrid`, `grok`, `hy_v4`, `jamba`, `kimi-k3`, `kimi-linear`, `mamba`, `mamba2`, `minicpm3`, `minimax-01`, `minimax-m2`, `minimax-m3`, `mistral4`, `mpt`, `nemotron_h`, `nemotron_h_moe`, `olmo2`, `olmoe`, `plamo2`, `qwen3tts`, `t5`
 
 ### 5. With NCCL
 
