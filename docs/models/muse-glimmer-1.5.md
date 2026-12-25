@@ -89,6 +89,9 @@ low, 14 prompts at temperature 1. NVFP4 on 25 December 2026, the INT4 file on 24
 14 answers with each NVFP4 version and 70 with INT4. At temperature 1 the answers differ from run to run, so the time per
 round is the fair comparison.
 
+The 8-bit KV cache costs no speed: at q8_0 and `-c 163840` the same 14 prompts took 45.1 ms per round, the 20k-token
+prompt ran at 1,169 t/s and the VRAM ended at 18.32 GB.
+
 With the INT4 file on the same PC, 19 December 2026 (build 14156, the code of v1.2.9). One run of
 each request, reasoning effort low, before `--spec-draft-sampling probabilistic` joined the command.
 
