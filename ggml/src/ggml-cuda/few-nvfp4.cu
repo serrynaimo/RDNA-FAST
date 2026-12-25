@@ -15,8 +15,18 @@
 // second load. Measure that on a whole model or on a matrix over 80 MB: smaller ones repeat out of the Infinity Cache, there
 // it looked slower. Whole passes of Muse Glimmer 1.5 30B (RX 7900 XT, 2026-12-24, 16 columns): 35.5 -> 31.9 ms, Q4_K 34.8.
 // From 17 columns on a CUDA block takes 2 or 4 groups of 16 columns, which share the decoded weights.
+//
+// [TAG_NVFP4_TILES] In the file the 36-byte blocks of a row follow each other, so the lanes of a warp read 16 places that are a row
+// apart. The tiled layout keeps the 512 bytes of codes that a warp reads in one step together, and their 64 bytes of scales. Whole passes of the same model
+// (2026-12-25), file / tiled in ms: 1 column 23.3 / 23.3, 4 29.7 / 28.0, 8 30.5 / 28.8, 16 31.7 / 29.6, 32 44.9 / 43.8, 64 65.1 / 65.0,
+// 256 225 / 207, 512 491 / 380, 1024 869 / 742 (the file layout with the WMMA GEMM from 512 columns on).
 
 #include "few-nvfp4.cuh"
+
+#include <algorithm>
+#include <cstring>
+#include <thread>
+#include <vector>
 
 #if defined(GGML_USE_HIP)
 typedef uint32_t fn_u32x4  __attribute__((ext_vector_type(4)));
@@ -92,6 +102,17 @@ static __device__ __forceinline__ fn_u32x8 fn_swap_halves(const fn_u32x8 v) {
 #undef FN_SWAP
 }
 
+// 16 rows in the tiled layout (ggml_cuda_nvfp4_tiles): first the codes, 512 bytes per block of 64 values, 16 bytes with the
+// groups 0 and 1 of each row, then 16 bytes with the groups 2 and 3 of each row, then the scales, 4 bytes per row and block
+struct fn_tile {
+    const fn_u32x4 * q;
+    const uint32_t * d;
+    __device__ __forceinline__ fn_tile(const char * x, const int row, const int nrows, const int nblocks, const int64_t stride_row) {
+        q = (const fn_u32x4 *) (x + int64_t(min(row, nrows - FN_NROWS))*stride_row);
+        d = (const uint32_t *) (q + int64_t(nblocks)*(2*FN_NROWS));
+    }
+};
+
 static __device__ __forceinline__ fn_half16 fn_load_y(const fn_u32x4 * y) {
     const fn_u32x4 lo = y[0];
     const fn_u32x4 hi = y[1];
@@ -101,7 +122,7 @@ static __device__ __forceinline__ fn_half16 fn_load_y(const fn_u32x4 * y) {
 
 // A CUDA block has nmt tiles of 16 rows and ncg groups of 16 columns. half: at most 8 columns. ahead: see above.
 // blockIdx: the row tiles, the column groups from col0 on, the channel
-template <int ncg, bool half, int nmt, bool ahead>
+template <int ncg, bool half, int nmt, bool ahead, bool tiled>
 __launch_bounds__(FN_NWARPS*WARP_SIZE, 1)
 static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, const float * x_scale, float * dst,
         const int nblocks, const int nrows_x, const int ncols, const int col0, const int64_t stride_row_x, const int64_t stride_col_dst,
@@ -126,10 +147,19 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
     const int        yg = 2*((ncols + FN_NCOLS - 1)/FN_NCOLS*FN_NCOLS); // fn_u32x4 per group of 16 values
     const fn_u32x4 * y  = (const fn_u32x4 *) y_ptr + int64_t(blockIdx.z)*nblocks*(FN_NGROUP*yg) + 2*(colb + (half ? l % 8 : l));
 
-    const uint32_t * xr[nmt];
+    // tiled: the scales (4 per row) and codes (16 bytes per half and row) of a block lie together, see fn_tile
+    const uint32_t * xd[nmt];
+    const uint32_t * xq[nmt];
 #pragma unroll
     for (int t = 0; t < nmt; ++t) {
-        xr[t] = (const uint32_t *) (x + int64_t(min(row0 + t*FN_NROWS + l, nrows_x - 1))*stride_row_x);
+        if constexpr (tiled) {
+            const fn_tile xt(x, row0 + t*FN_NROWS, nrows_x, nblocks, stride_row_x);
+            xd[t] = xt.d + l;
+            xq[t] = (const uint32_t *) (xt.q + 16*h + l);
+        } else {
+            xd[t] = (const uint32_t *) (x + int64_t(min(row0 + t*FN_NROWS + l, nrows_x - 1))*stride_row_x);
+            xq[t] = xd[t] + 1 + 4*h;
+        }
     }
 
     fn_float8 acc[nmt][ncg] = {};
@@ -142,11 +172,18 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
     const auto load_x = [&](const int kb, fn_codes & c) {
 #pragma unroll
         for (int t = 0; t < nmt; ++t) {
-            const uint32_t * xb = xr[t] + kb*int(sizeof(block_nvfp4)/4);
-            c.d[t] = xb[0] >> (16*h);
+            constexpr int sd = tiled ? FN_NROWS : int(sizeof(block_nvfp4)/4);
+            constexpr int sq = tiled ? 2*FN_NROWS*4 : int(sizeof(block_nvfp4)/4);
+            c.d[t] = xd[t][kb*sd] >> (16*h);
+            const uint32_t * q = xq[t] + kb*sq;
+            if constexpr (tiled) {
+                const fn_u32x4 v = *(const fn_u32x4 *) q;
+                c.q[t][0] = v[0]; c.q[t][1] = v[1]; c.q[t][2] = v[2]; c.q[t][3] = v[3];
+            } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                c.q[t][i] = xb[1 + 4*h + i];
+                for (int i = 0; i < 4; ++i) {
+                    c.q[t][i] = q[i];
+                }
             }
         }
     };
@@ -242,6 +279,170 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
 #endif // defined(GGML_USE_HIP) && defined(RDNA3)
 }
 
+// Tiled weights times 1 or 2 columns: the f16 weights times the f32 activations, nothing to convert before. A block has 16 rows, a
+// lane the half of each block that it holds in the other kernels.
+template <int ncols>
+__launch_bounds__(FN_NWARPS*WARP_SIZE, 1)
+static __global__ void mul_mat_vec_nvfp4_tiled(const char * x, const float * y, const float * x_scale, float * dst,
+        const int nblocks, const int nrows_x, const int64_t stride_row_x, const int64_t stride_col_y, const int64_t stride_col_dst) {
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    extern __shared__ float buf_sum_few_nvfp4[];
+
+    const int lane = threadIdx.x;
+    const int l    = lane % 16;
+    const int h    = lane / 16;
+    const int row0 = blockIdx.x*FN_NROWS;
+
+    const fn_tile xt(x, row0, nrows_x, nblocks, stride_row_x);
+    const uint32_t * xd = xt.d + l;
+    const fn_u32x4 * xq = xt.q + 16*h + l;
+
+    float acc[ncols] = {};
+    for (int kb = threadIdx.y; kb < nblocks; kb += FN_NWARPS) {
+        const uint32_t d = xd[kb*FN_NROWS];
+        const fn_u32x4 q = xq[kb*(2*FN_NROWS)];
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const fn_half16 w = __builtin_bit_cast(fn_half16, fn_decode16(q[2*g + 0], q[2*g + 1], (d >> (16*h + 8*g)) & 0x7Fu));
+#pragma unroll
+            for (int c = 0; c < ncols; ++c) {
+                const float4 * yb = (const float4 *) (y + c*stride_col_y) + (kb*FN_NGROUP + 2*h + g)*4;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float4 v = yb[i];
+                    acc[c] = fmaf((float) w[4*i + 0], v.x, acc[c]);
+                    acc[c] = fmaf((float) w[4*i + 1], v.y, acc[c]);
+                    acc[c] = fmaf((float) w[4*i + 2], v.z, acc[c]);
+                    acc[c] = fmaf((float) w[4*i + 3], v.w, acc[c]);
+                }
+            }
+        }
+    }
+
+    // reduce the sums over the halves and warps
+    float * buf_sum = buf_sum_few_nvfp4;
+#pragma unroll
+    for (int c = 0; c < ncols; ++c) {
+        buf_sum[(threadIdx.y*ncols + c)*WARP_SIZE + lane] = acc[c];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0 || h > 0) {
+        return;
+    }
+    const float scale = x_scale ? *x_scale : 1.0f;
+#pragma unroll
+    for (int c = 0; c < ncols; ++c) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < FN_NWARPS; ++w) {
+            sum += buf_sum[(w*ncols + c)*WARP_SIZE + l] + buf_sum[(w*ncols + c)*WARP_SIZE + 16 + l];
+        }
+        dst[c*stride_col_dst + row0 + l] = scale*sum;
+    }
+#else
+    GGML_UNUSED_VARS(x, y, x_scale, dst, nblocks, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+}
+
+// Tiled weights times 256 columns per block: its 4 warps work on the same 4 tiles of 16 rows and all of K, with 64 columns each.
+// Each warp decodes one tile of a block of 64 values into the shared memory for all of them. Two buffers: the next block is
+// decoded while the current one is used, its codes were loaded one step before.
+static constexpr int FN_SHARED_NMT = FN_NWARPS;
+static constexpr int FN_SHARED_NCG = 4;
+static constexpr int FN_SHARED_BUF = FN_SHARED_NMT*QK_NVFP4*FN_NROWS*sizeof(half); // bytes per block of 64 values
+
+__launch_bounds__(FN_NWARPS*WARP_SIZE, 1)
+static __global__ void mul_mat_shared_nvfp4_tiled(const char * x, const half2 * y_ptr, const float * x_scale, float * dst,
+        const int nblocks, const int nrows_x, const int ncols, const int64_t stride_row_x, const int64_t stride_col_dst) {
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+    extern __shared__ __align__(16) fn_u32x4 buf_x_few_nvfp4[];
+    constexpr int nmt = FN_SHARED_NMT;
+    constexpr int ncg = FN_SHARED_NCG;
+
+    const int warp = threadIdx.y;
+    const int l    = threadIdx.x % 16;
+    const int h    = threadIdx.x / 16;
+    const int row0 = blockIdx.x*(nmt*FN_NROWS);
+    const int colb = (blockIdx.y*FN_NWARPS + warp)*(ncg*FN_NCOLS);
+
+    const int        yg = 2*((ncols + FN_NCOLS - 1)/FN_NCOLS*FN_NCOLS); // fn_u32x4 per group of 16 values
+    const fn_u32x4 * y  = (const fn_u32x4 *) y_ptr + 2*(colb + l);
+
+    const fn_tile xt(x, row0 + warp*FN_NROWS, nrows_x, nblocks, stride_row_x);
+    struct fn_codes {
+        uint32_t d;
+        fn_u32x4 q;
+    };
+    const auto load_x = [&](const int kb) {
+        return fn_codes{xt.d[kb*FN_NROWS + l] >> (16*h), xt.q[kb*(2*FN_NROWS) + 16*h + l]};
+    };
+    const auto buf = [&](const int kb, const int t, const int g) {
+        return buf_x_few_nvfp4 + (kb % 2)*(FN_SHARED_BUF/sizeof(fn_u32x4)) + ((t*FN_NGROUP + g)*FN_NROWS + l)*2;
+    };
+    const auto decode = [&](const int kb, const fn_codes & c) {
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const fn_u32x8 v = fn_decode16(c.q[2*g + 0], c.q[2*g + 1], (c.d >> (8*g)) & 0x7Fu);
+            fn_u32x4 * b = buf(kb, warp, 2*h + g);
+            b[0] = __builtin_shufflevector(v, v, 0, 1, 2, 3);
+            b[1] = __builtin_shufflevector(v, v, 4, 5, 6, 7);
+        }
+    };
+
+    fn_float8 acc[nmt][ncg] = {};
+    decode(0, load_x(0));
+    fn_codes next = load_x(min(1, nblocks - 1));
+    __syncthreads();
+    for (int kb = 0; kb < nblocks; ++kb) {
+        const fn_codes c = next;
+        if (kb + 2 < nblocks) {
+            next = load_x(kb + 2);
+        }
+        if (kb + 1 < nblocks) {
+            decode(kb + 1, c);
+        }
+        const fn_u32x4 * yb = y + int64_t(kb)*(FN_NGROUP*yg);
+#pragma unroll
+        for (int g = 0; g < FN_NGROUP; ++g) {
+            fn_half16 b[nmt];
+#pragma unroll
+            for (int t = 0; t < nmt; ++t) {
+                b[t] = fn_load_y(buf(kb, t, g));
+            }
+#pragma unroll
+            for (int j = 0; j < ncg; ++j) {
+                const fn_half16 a = fn_load_y(yb + g*yg + j*(2*FN_NCOLS));
+#pragma unroll
+                for (int t = 0; t < nmt; ++t) {
+                    acc[t][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b[t], acc[t][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const float scale = x_scale ? *x_scale : 1.0f;
+#pragma unroll
+    for (int t = 0; t < nmt; ++t) {
+        const int i = row0 + t*FN_NROWS + l;
+#pragma unroll
+        for (int j = 0; j < ncg; ++j) {
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                const int col = colb + j*FN_NCOLS + 2*v + h;
+                if (i < nrows_x && col < ncols) {
+                    dst[int64_t(col)*stride_col_dst + i] = scale*acc[t][j][v];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, y_ptr, x_scale, dst, nblocks, nrows_x, ncols, stride_row_x, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+}
+
 bool ggml_cuda_few_nvfp4_supported(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
 #if defined(GGML_USE_HIP)
     static const bool off = getenv("ROCMFPX_FEW_NVFP4") && atoi(getenv("ROCMFPX_FEW_NVFP4")) == 0;
@@ -260,7 +461,7 @@ bool ggml_cuda_few_nvfp4_supported(const ggml_tensor * src0, const ggml_tensor *
 }
 
 // ngroups: the number of blocks with ncg column groups, from column col0 on
-template <int ncg, bool half>
+template <int ncg, bool half, bool tiled>
 static void launch_mul_mat_few_nvfp4(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         const half2 * y, const float * x_scale, const int col0, const int ngroups, const int nsm, cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -280,14 +481,19 @@ static void launch_mul_mat_few_nvfp4(const ggml_tensor * src0, const ggml_tensor
     const bool big = ne01*ngroups >= int64_t(nsm)*2*(2*FN_NROWS);
     if constexpr (ncg == 1) {
         if (big) {
-            launch(mul_mat_few_nvfp4<ncg, half, 1, true>, 1);
+            launch(mul_mat_few_nvfp4<ncg, half, 1, true, tiled>, 1);
             return;
         }
     } else if (big) {
-        launch(mul_mat_few_nvfp4<ncg, half, 2, false>, 2);
+        launch(mul_mat_few_nvfp4<ncg, half, 2, false, tiled>, 2);
         return;
     }
-    launch(mul_mat_few_nvfp4<ncg, half, 1, false>, 1);
+    launch(mul_mat_few_nvfp4<ncg, half, 1, false, tiled>, 1);
+}
+
+static void few_nvfp4_convert(const ggml_tensor * src1, half2 * y, const int64_t ncg, cudaStream_t stream) {
+    few_nvfp4_convert_src1<<<dim3(src1->ne[0]/QK_NVFP4, ncg, src1->ne[2]*src1->ne[3]), FN_CONVERT_THREADS, 0, stream>>>((const float *) src1->data, y,
+        (int) src1->ne[1], src1->nb[1]/sizeof(float), src1->nb[2]/sizeof(float), src1->nb[3]/sizeof(float), (int) src1->ne[2]);
 }
 
 void ggml_cuda_mul_mat_few_nvfp4(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
@@ -300,28 +506,164 @@ void ggml_cuda_mul_mat_few_nvfp4(ggml_backend_cuda_context & ctx, const ggml_ten
 
     cudaStream_t  stream  = ctx.stream();
     const int     nsm     = ggml_cuda_info().devices[ctx.device].nsm;
-    const int     nblocks = ne00/QK_NVFP4;
     const int     ncg_all = (ne11 + FN_NCOLS - 1)/FN_NCOLS;
     const float * x_scale = x_scale_t ? (const float *) x_scale_t->data : nullptr;
 
     ggml_cuda_pool_alloc<half2> y(ctx.pool(), ne12*ne13*ne00*ncg_all*FN_NCOLS/2);
-    few_nvfp4_convert_src1<<<dim3(nblocks, ncg_all, ne12*ne13), FN_CONVERT_THREADS, 0, stream>>>((const float *) src1->data, y.get(), (int) ne11,
-        nb11/sizeof(float), nb12/sizeof(float), nb13/sizeof(float), (int) ne12);
+    few_nvfp4_convert(src1, y.get(), ncg_all, stream);
 
     if (ne11 <= FN_NCOLS/2) {
-        launch_mul_mat_few_nvfp4<1, true>(src0, src1, dst, y.get(), x_scale, 0, 1, nsm, stream);
+        launch_mul_mat_few_nvfp4<1, true, false>(src0, src1, dst, y.get(), x_scale, 0, 1, nsm, stream);
         return;
     }
     int cg = 0;
     if (const int n = ncg_all/4; n > 0) {
-        launch_mul_mat_few_nvfp4<4, false>(src0, src1, dst, y.get(), x_scale, 0, n, nsm, stream);
+        launch_mul_mat_few_nvfp4<4, false, false>(src0, src1, dst, y.get(), x_scale, 0, n, nsm, stream);
         cg = 4*n;
     }
     if (const int n = (ncg_all - cg)/2; n > 0) {
-        launch_mul_mat_few_nvfp4<2, false>(src0, src1, dst, y.get(), x_scale, cg*FN_NCOLS, n, nsm, stream);
+        launch_mul_mat_few_nvfp4<2, false, false>(src0, src1, dst, y.get(), x_scale, cg*FN_NCOLS, n, nsm, stream);
         cg += 2*n;
     }
     if (const int n = ncg_all - cg; n > 0) {
-        launch_mul_mat_few_nvfp4<1, false>(src0, src1, dst, y.get(), x_scale, cg*FN_NCOLS, n, nsm, stream);
+        launch_mul_mat_few_nvfp4<1, false, false>(src0, src1, dst, y.get(), x_scale, cg*FN_NCOLS, n, nsm, stream);
+    }
+}
+
+bool ggml_cuda_nvfp4_tiles_supported(const int cc) {
+#if defined(GGML_USE_HIP)
+    static const bool off = getenv("ROCMFPX_FEW_NVFP4") && atoi(getenv("ROCMFPX_FEW_NVFP4")) == 0;
+    return !off && GGML_CUDA_CC_IS_RDNA3_0(cc);
+#else
+    GGML_UNUSED(cc);
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
+bool ggml_cuda_nvfp4_tiles_fit(const ggml_tensor * t) {
+    return t->type == GGML_TYPE_NVFP4 && !t->view_src && ggml_is_contiguous(t) && t->ne[2] == 1 && t->ne[3] == 1 &&
+        t->ne[0] % QK_NVFP4 == 0 && t->ne[1] % FN_NROWS == 0;
+}
+
+// the rows of one tile, nblocks*16 blocks, between the two layouts
+static void nvfp4_convert_tile(char * tiled, char * file, const int64_t nblocks, const bool to_tiled) {
+    constexpr size_t nq = sizeof(block_nvfp4::qs)/2;
+    static_assert(sizeof(block_nvfp4) == 36 && nq == 16, "unexpected NVFP4 block");
+    for (int64_t kb = 0; kb < nblocks; ++kb) {
+        char * q = tiled + kb*(2*FN_NROWS*nq);
+        char * d = tiled + nblocks*(2*FN_NROWS*nq) + kb*(FN_NROWS*4);
+        for (int r = 0; r < FN_NROWS; ++r) {
+            block_nvfp4 * b = (block_nvfp4 *) (file + (r*nblocks + kb)*sizeof(block_nvfp4));
+            if (to_tiled) {
+                memcpy(d + 4*r, b->d, 4);
+                memcpy(q + nq*r, b->qs, nq);
+                memcpy(q + nq*(FN_NROWS + r), b->qs + nq, nq);
+            } else {
+                memcpy(b->d, d + 4*r, 4);
+                memcpy(b->qs, q + nq*r, nq);
+                memcpy(b->qs + nq, q + nq*(FN_NROWS + r), nq);
+            }
+        }
+    }
+}
+
+void ggml_cuda_nvfp4_convert_tiles(void * tiled, void * file, const int64_t nblocks, const int64_t ntiles, const bool to_tiled) {
+    const int64_t size  = nblocks*FN_NROWS*sizeof(block_nvfp4);
+    const auto    range = [&](const int64_t t0, const int64_t t1) {
+        for (int64_t t = t0; t < t1; ++t) {
+            nvfp4_convert_tile((char *) tiled + t*size, (char *) file + t*size, nblocks, to_tiled);
+        }
+    };
+    // a thread per 4 MB, at most 8
+    const int64_t nth = std::max<int64_t>(1, std::min<int64_t>({ntiles, ntiles*size/(4 << 20), 8, std::thread::hardware_concurrency()/2}));
+    std::vector<std::thread> threads;
+    for (int64_t i = 1; i < nth; ++i) {
+        threads.emplace_back(range, ntiles*i/nth, ntiles*(i + 1)/nth);
+    }
+    range(0, ntiles/nth);
+    for (std::thread & t : threads) {
+        t.join();
+    }
+}
+
+bool ggml_cuda_mul_mat_nvfp4_tiled_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src1 = dst->src[1];
+    return ggml_cuda_nvfp4_tiles_fit(dst->src[0]) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) &&
+        ggml_get_op_params_i32(dst, 1) == GGML_HINT_NONE;
+}
+
+// one matrix of activations
+static void mul_mat_nvfp4_tiled_2d(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+        const float * x_scale) {
+    GGML_TENSOR_BINARY_OP_LOCALS;
+
+    cudaStream_t stream  = ctx.stream();
+    const int    nsm     = ggml_cuda_info().devices[ctx.device].nsm;
+    const int    nblocks = ne00/QK_NVFP4;
+
+    if (ne11 <= 2) {
+        const ggml_cuda_kernel_launch_params params(dim3(ne01/FN_NROWS, 1, 1), dim3(WARP_SIZE, FN_NWARPS, 1), FN_NWARPS*ne11*WARP_SIZE*sizeof(float), stream);
+        const auto launch = [&](auto kernel) {
+            ggml_cuda_kernel_launch(kernel, params, (const char *) src0->data, (const float *) src1->data, x_scale, (float *) dst->data,
+                nblocks, (int) ne01, (int64_t) nb01, (int64_t) (nb11/sizeof(float)), (int64_t) (nb1/sizeof(float)));
+        };
+        if (ne11 == 1) {
+            launch(mul_mat_vec_nvfp4_tiled<1>);
+        } else {
+            launch(mul_mat_vec_nvfp4_tiled<2>);
+        }
+        return;
+    }
+
+    const int ncg_all = (ne11 + FN_NCOLS - 1)/FN_NCOLS;
+    ggml_cuda_pool_alloc<half2> y(ctx.pool(), ne10*ncg_all*FN_NCOLS/2);
+    few_nvfp4_convert(src1, y.get(), ncg_all, stream);
+
+    if (ne11 <= FN_NCOLS/2) {
+        launch_mul_mat_few_nvfp4<1, true, true>(src0, src1, dst, y.get(), x_scale, 0, 1, nsm, stream);
+        return;
+    }
+    int cg = 0; // column groups done
+    // the blocks of the shared decode have all of K, so matrices with few rows would leave CUs idle: those split K instead
+    if (const int n = ncg_all/(FN_NWARPS*FN_SHARED_NCG); n > 0 && ne01 >= 1024) {
+        const dim3 block_nums((ne01 + FN_SHARED_NMT*FN_NROWS - 1)/(FN_SHARED_NMT*FN_NROWS), n, 1);
+        const ggml_cuda_kernel_launch_params params(block_nums, dim3(WARP_SIZE, FN_NWARPS, 1), 2*FN_SHARED_BUF, stream);
+        ggml_cuda_kernel_launch(mul_mat_shared_nvfp4_tiled, params, (const char *) src0->data, (const half2 *) y.get(), x_scale, (float *) dst->data,
+            nblocks, (int) ne01, (int) ne1, (int64_t) nb01, (int64_t) (nb1/sizeof(float)));
+        cg = n*FN_NWARPS*FN_SHARED_NCG;
+    }
+    if (const int n = (ncg_all - cg)/4; n > 0) {
+        launch_mul_mat_few_nvfp4<4, false, true>(src0, src1, dst, y.get(), x_scale, cg*FN_NCOLS, n, nsm, stream);
+        cg += 4*n;
+    }
+    if (const int n = (ncg_all - cg)/2; n > 0) {
+        launch_mul_mat_few_nvfp4<2, false, true>(src0, src1, dst, y.get(), x_scale, cg*FN_NCOLS, n, nsm, stream);
+        cg += 2*n;
+    }
+    if (const int n = ncg_all - cg; n > 0) {
+        launch_mul_mat_few_nvfp4<1, false, true>(src0, src1, dst, y.get(), x_scale, cg*FN_NCOLS, n, nsm, stream);
+    }
+}
+
+void ggml_cuda_mul_mat_nvfp4_tiled(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_tensor * x_scale_t) {
+    GGML_ASSERT(ggml_cuda_nvfp4_tiles_fit(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
+    const float * x_scale = x_scale_t ? (const float *) x_scale_t->data : nullptr;
+
+    // several matrices of activations: all as one if they follow each other, else one at a time
+    ggml_tensor y = *src1;
+    ggml_tensor d = *dst;
+    const int64_t n = src1->ne[2]*src1->ne[3];
+    y.ne[2] = y.ne[3] = d.ne[2] = d.ne[3] = 1;
+    if (n == 1 || ggml_is_contiguous(src1)) {
+        y.ne[1] = d.ne[1] = src1->ne[1]*n;
+        mul_mat_nvfp4_tiled_2d(ctx, src0, &y, &d, x_scale);
+        return;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        y.data = (char *) src1->data + i % src1->ne[2]*src1->nb[2] + i / src1->ne[2]*src1->nb[3];
+        d.data = (char *) dst->data  + i*dst->nb[2];
+        mul_mat_nvfp4_tiled_2d(ctx, src0, &y, &d, x_scale);
     }
 }

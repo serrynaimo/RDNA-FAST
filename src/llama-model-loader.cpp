@@ -1045,12 +1045,32 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
     return cur;
 }
 
+std::vector<ggml_backend_buffer_type_t> llama_weight_bufts(ggml_backend_dev_t dev) {
+    std::vector<ggml_backend_buffer_type_t> res;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto get_bufts = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_weight_bufts") : nullptr;
+    for (ggml_backend_buffer_type_t * bufts = get_bufts ? get_bufts(dev) : nullptr; bufts && *bufts; ++bufts) {
+        res.push_back(*bufts);
+    }
+    return res;
+}
+
+ggml_backend_buffer_type_t llama_plain_buft(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    for (auto * weight_buft : llama_weight_bufts(dev)) {
+        if (weight_buft == buft) {
+            return ggml_backend_dev_buffer_type(dev);
+        }
+    }
+    return buft;
+}
+
 // checks if the weight tensor can be used with the specified buffer type and device
 static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w, ggml_op op, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
     GGML_ASSERT(w != nullptr);
 
-    if (op == GGML_OP_NONE) {
-        return true;
+    if (op == GGML_OP_NONE) { // any type, but not one with a layout of its own
+        return llama_plain_buft(buft) == buft;
     }
 
     ggml_init_params params = {

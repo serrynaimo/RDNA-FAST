@@ -1298,6 +1298,7 @@ struct test_case {
     virtual bool use_scheduler_allocation() { return false; }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
+    virtual ggml_backend_buffer_type_t weight_buft(ggml_backend_t backend) { return ggml_backend_get_default_buffer_type(backend); }
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
@@ -1455,7 +1456,7 @@ struct test_case {
 
         ggml_backend_buffer_ptr buf_weights(nullptr);
         if (ctx_weights) {
-            buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend1));
+            buf_weights.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), weight_buft(backend1)));
             if (buf_weights == NULL) {
                 printf("failed to allocate weight tensors [%s] ", ggml_backend_name(backend1));
                 return test_status_t::FAIL;
@@ -1626,7 +1627,7 @@ struct test_case {
 
         ggml_backend_buffer_ptr buf_weights(nullptr);
         if (ctx_weights) {
-            buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
+            buf_weights.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), weight_buft(backend)));
             if (buf_weights == NULL) {
                 printf("failed to allocate weight tensors\n");
                 return false;
@@ -9734,6 +9735,72 @@ struct test_mul_mat_add : public test_case {
     }
 };
 
+// ROCmFPX [TAG_NVFP4_TILES] NVFP4 weights in the buffer type that the model loader takes for them (the default one on other
+// devices), times n columns and optionally the scalar weight scale. Parts of the weights are also read and written.
+struct test_mul_mat_weight_buft : public test_case {
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const bool scale;
+    const int64_t nc; // matrices of activations
+    const bool view;  // their rows and they themselves do not follow each other
+
+    test_mul_mat_weight_buft(int64_t m, int64_t n, int64_t k, bool scale, int64_t nc = 1, bool view = false)
+        : m(m), n(n), k(k), scale(scale), nc(nc), view(view) {}
+
+    std::string vars() override { return VARS_TO_STR6(m, n, k, scale, nc, view); }
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MUL_MAT_WEIGHT_BUFT"; }
+    double max_nmse_err() override { return 5e-4; }
+    bool run_whole_graph() override { return true; }
+    bool use_weight_context() override { return true; }
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 2*m*n*k*nc; }
+
+    ggml_backend_buffer_type_t weight_buft(ggml_backend_t backend) override {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        auto get_bufts = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_weight_bufts");
+        ggml_backend_buffer_type_t * bufts = get_bufts ? get_bufts(dev) : nullptr;
+        return bufts && *bufts ? *bufts : ggml_backend_get_default_buffer_type(backend);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override { GGML_UNUSED(ctx); GGML_ABORT("needs a context for the weights"); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx_weights, GGML_TYPE_NVFP4, k, m);
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, view ? k + 3 : k, view ? n + 1 : n, nc);
+        if (view) {
+            b = ggml_view_3d(ctx, b, k, n, nc, b->nb[1], b->nb[2], sizeof(float));
+        }
+        ggml_set_name(a, "weights");
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        if (scale) {
+            out = ggml_mul(ctx, out, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1));
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        ggml_tensor * a = ggml_get_tensor(ctx, "weights");
+        if (!a) {
+            return;
+        }
+        const size_t size = ggml_nbytes(a);
+        std::vector<uint8_t> all(size), part(size);
+        ggml_backend_tensor_get(a, all.data(), 0, size);
+        for (const auto & r : std::vector<std::pair<size_t, size_t>>{{0, 36}, {36*7 + 5, size/3}, {size/2 + 1, size - size/2 - 1}}) {
+            ggml_backend_tensor_get(a, part.data(), r.first, r.second);
+            GGML_ASSERT(memcmp(part.data(), all.data() + r.first, r.second) == 0);
+            for (size_t i = 0; i < r.second; ++i) { // other values with valid scales, a part at a time
+                part[i] ^= (r.first + i) % 36 < 4 ? 0x01 : 0x35;
+                all[r.first + i] = part[i];
+            }
+            ggml_backend_tensor_set(a, part.data(), r.first, r.second);
+        }
+        ggml_backend_tensor_get(a, part.data(), 0, size);
+        GGML_ASSERT(part == all);
+    }
+};
+
 struct test_mul_mat_vec_fusion : public test_case {
     const ggml_type type;
     const ggml_glu_op glu_op;
@@ -14575,6 +14642,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,   64, 13, 4608, {3, 2}, {2, 2}));
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1024, 600, 2304, {1, 1}, {1, 1}));
+    // [TAG_NVFP4_TILES] all kernels of the tiled layout: 1 and 2 columns, a part of 16, groups of 16 and mixes of them, prompt
+    // batches, for big and small matrices, an odd number of blocks of 64 values and of tiles of 16 rows, one block
+    for (int64_t n : {1, 2, 3, 4, 8, 9, 16, 17, 32, 33, 48, 64, 100, 128, 200, 256, 300, 512, 1000}) {
+        test_cases.emplace_back(new test_mul_mat_weight_buft(1024, n, 2304, n % 2 == 0));
+        test_cases.emplace_back(new test_mul_mat_weight_buft(6160, n, 1088, n % 2 == 1));
+        test_cases.emplace_back(new test_mul_mat_weight_buft( 256, n, 4096, false));
+    }
+    for (int64_t n : {1, 3, 16, 40, 260}) {
+        test_cases.emplace_back(new test_mul_mat_weight_buft(  16, n,   64, true));
+        test_cases.emplace_back(new test_mul_mat_weight_buft(2064, n,  128, false));
+        test_cases.emplace_back(new test_mul_mat_weight_buft(1040, n, 6656, true));
+        test_cases.emplace_back(new test_mul_mat_weight_buft(1024, n, 2304, true,  3, false));
+        test_cases.emplace_back(new test_mul_mat_weight_buft(1024, n, 2304, false, 3, true));
+    }
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));

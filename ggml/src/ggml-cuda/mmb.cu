@@ -1,4 +1,5 @@
 #include "mmb.cuh"
+#include "few-nvfp4.cuh"
 
 #if defined(GGML_USE_HIP)
 #include "unary.cuh"
@@ -886,6 +887,9 @@ uint16_t * ggml_cuda_mmb_cache_reserve(ggml_backend_cuda_context & ctx, const gg
 }
 
 bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (ggml_cuda_nvfp4_is_tiled(src0)) { // [TAG_NVFP4_TILES]
+        return false;
+    }
     if (!mmb_enabled()) return false;
     if (ggml_cuda_should_use_mm_few_rows(src0, src1, dst)) return false;   // keep in sync with the dispatch in ggml_cuda_mul_mat
 #if defined(GGML_USE_HIP)

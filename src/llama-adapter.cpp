@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-model-loader.h"
 
 #include <map>
 #include <cassert>
@@ -340,7 +341,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             throw std::runtime_error("LoRA tensor '" + name + "' targets a prism.hadamard latent lookup table, which is not supported");
         }
 
-        auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
+        auto * buft = llama_plain_buft(ggml_backend_buffer_get_type(model_tensor->buffer));
 
         // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
         for (auto & ex : buft_extra) {

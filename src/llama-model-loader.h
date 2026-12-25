@@ -15,9 +15,17 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 // lists of buffer types used for each layer
 using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
+
+// ROCmFPX [TAG_NVFP4_TILES] the buffer types in which a device keeps some weights in a layout of its own (none on most devices)
+std::vector<ggml_backend_buffer_type_t> llama_weight_bufts(ggml_backend_dev_t dev);
+
+// the type for other data next to a weight in buft: buft itself, or the default type of its device if buft is one of these
+ggml_backend_buffer_type_t llama_plain_buft(ggml_backend_buffer_type_t buft);
 
 enum llama_fver {
     GGUF_FILE_VERSION_V1 = 1,

@@ -1,3 +1,4 @@
+#include "few-nvfp4.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
@@ -2150,6 +2151,7 @@ static void mul_mat_vec_q_switch_type(
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+    GGML_ASSERT(!ggml_cuda_nvfp4_is_tiled(src0)); // [TAG_NVFP4_TILES]
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.

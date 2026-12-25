@@ -1,4 +1,5 @@
 #include "hc-mix.cuh"
+#include "few-nvfp4.cuh"
 #include "idx-relu-sum.cuh"
 #include "mmb.cuh"
 #include "gdn-conv.cuh"
@@ -1207,7 +1208,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
-    if (ggml_backend_buffer_is_cuda(src->buffer)) {
+    if (ggml_backend_buffer_is_cuda(src->buffer) && !ggml_cuda_nvfp4_is_tiled(src)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
@@ -1236,7 +1237,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
-        if (!ggml_backend_buffer_is_cuda(src_buf)) {
+        if (!ggml_backend_buffer_is_cuda(src_buf) || ggml_cuda_nvfp4_is_tiled(srcs[i])) {
             return false;
         }
     }
@@ -1308,6 +1309,7 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
 struct ggml_backend_cuda_buffer_type_context {
     int device;
     std::string name;
+    bool nvfp4_tiles = false; // [TAG_NVFP4_TILES]
 };
 
 static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
@@ -1319,6 +1321,94 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
 static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
 }
+
+// ROCmFPX [TAG_NVFP4_TILES] the buffers that hold NVFP4 matrices in tiles: written and read in the layout of the file
+static bool ggml_backend_buffer_has_nvfp4_tiles(ggml_backend_buffer_t buffer) {
+    return buffer && ggml_backend_buft_is_cuda(buffer->buft) && ((ggml_backend_cuda_buffer_type_context *) buffer->buft->context)->nvfp4_tiles;
+}
+
+bool ggml_cuda_nvfp4_is_tiled(const ggml_tensor * t) {
+    return t->type == GGML_TYPE_NVFP4 && ggml_backend_buffer_has_nvfp4_tiles(t->view_src ? t->view_src->buffer : t->buffer);
+}
+
+static size_t ggml_cuda_nvfp4_max_tiles(const ggml_tensor * tensor) {
+    return std::min<size_t>(tensor->ne[1]/16, std::max<size_t>(1, ((size_t) 16 << 20)/(16*tensor->nb[1])));
+}
+
+// calls fn(position in the tensor, tiles) for pieces of whole tiles, about 16 MB each, that cover [offset, offset + size)
+template <typename F>
+static void ggml_cuda_nvfp4_for_tiles(const ggml_tensor * tensor, const size_t offset, const size_t size, F && fn) {
+    GGML_ASSERT(ggml_cuda_nvfp4_tiles_fit(tensor) && offset + size <= ggml_nbytes(tensor));
+    const size_t tile = 16*tensor->nb[1];
+    const size_t nmax = ggml_cuda_nvfp4_max_tiles(tensor);
+    const size_t end  = (offset + size + tile - 1)/tile;
+    for (size_t t = offset/tile; t < end; t += nmax) {
+        fn(t*tile, std::min(nmax, end - t));
+    }
+}
+
+static void ggml_backend_cuda_nvfp4_tiles_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (tensor->type != GGML_TYPE_NVFP4) {
+        ggml_backend_cuda_buffer_get_tensor(buffer, tensor, data, offset, size);
+        return;
+    }
+    if (size == 0) {
+        return;
+    }
+    const size_t tile = 16*tensor->nb[1];
+    const std::unique_ptr<char[]> tiled(new char[ggml_cuda_nvfp4_max_tiles(tensor)*tile]);
+    const std::unique_ptr<char[]> file (new char[ggml_cuda_nvfp4_max_tiles(tensor)*tile]);
+    ggml_cuda_nvfp4_for_tiles(tensor, offset, size, [&](const size_t pos, const size_t n) {
+        ggml_backend_cuda_buffer_get_tensor(buffer, tensor, tiled.get(), pos, n*tile);
+        ggml_cuda_nvfp4_convert_tiles(tiled.get(), file.get(), tensor->ne[0]/QK_NVFP4, n, false);
+        const size_t begin = std::max(pos, offset);
+        const size_t end   = std::min(pos + n*tile, offset + size);
+        memcpy((char *) data + (begin - offset), file.get() + (begin - pos), end - begin);
+    });
+}
+
+static void ggml_backend_cuda_nvfp4_tiles_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (tensor->type != GGML_TYPE_NVFP4) {
+        ggml_backend_cuda_buffer_set_tensor(buffer, tensor, data, offset, size);
+        return;
+    }
+    if (size == 0) {
+        return;
+    }
+    const size_t tile = 16*tensor->nb[1];
+    const std::unique_ptr<char[]> tiled(new char[ggml_cuda_nvfp4_max_tiles(tensor)*tile]);
+    std::vector<char> file;
+    ggml_cuda_nvfp4_for_tiles(tensor, offset, size, [&](const size_t pos, const size_t n) {
+        const size_t begin = std::max(pos, offset);
+        const size_t end   = std::min(pos + n*tile, offset + size);
+        char * src = (char *) data + (begin - offset);
+        if (end - begin < n*tile) { // the rest of the tiles keeps its values
+            file.resize(n*tile);
+            ggml_backend_cuda_nvfp4_tiles_get_tensor(buffer, tensor, file.data(), pos, n*tile);
+            memcpy(file.data() + (begin - pos), src, end - begin);
+            src = file.data();
+        }
+        ggml_cuda_nvfp4_convert_tiles(tiled.get(), src, tensor->ne[0]/QK_NVFP4, n, true);
+        ggml_backend_cuda_buffer_set_tensor(buffer, tensor, tiled.get(), pos, n*tile);
+    });
+}
+
+static const ggml_backend_buffer_i ggml_backend_cuda_nvfp4_tiles_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_cuda_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
+    /* .init_tensor     = */ ggml_backend_cuda_buffer_init_tensor,
+    /* .memset_tensor   = */ NULL,
+    /* .set_tensor      = */ ggml_backend_cuda_nvfp4_tiles_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cuda_nvfp4_tiles_get_tensor,
+    /* .set_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ NULL,
+    /* .cpy_tensor      = */ NULL,
+    /* .clear           = */ ggml_backend_cuda_buffer_clear,
+    /* .reset           = */ NULL,
+    /* .set_tensor_n    = */ NULL,
+    /* .get_tensor_n    = */ NULL,
+    /* .cpy_tensor_n    = */ NULL,
+};
 
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
@@ -1336,7 +1426,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
 
-    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+    return ggml_backend_buffer_init(buft, buft_ctx->nvfp4_tiles ? ggml_backend_cuda_nvfp4_tiles_buffer_interface : ggml_backend_cuda_buffer_interface, ctx, size);
 }
 
 // ROCmFPX [TAG_EH_SHARED] a CUDA buffer over [offset, offset + size) of another CUDA buffer's memory: the same type and
@@ -1411,6 +1501,34 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// ROCmFPX [TAG_NVFP4_TILES] the types for weights in a layout of their own, null-terminated: the model loader asks for these
+// before the default one, supports_op says what they take
+static ggml_backend_buffer_type_t * ggml_backend_cuda_device_get_weight_bufts(ggml_backend_dev_t dev) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    static ggml_backend_buffer_type   types[GGML_CUDA_MAX_DEVICES];
+    static ggml_backend_buffer_type_t lists[GGML_CUDA_MAX_DEVICES][2] = {};
+    static bool initialized = false;
+    if (!initialized) {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+            types[i] = {
+                /* .iface    = */ ggml_backend_cuda_buffer_type_interface,
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i) + "_NVFP4", true},
+            };
+            lists[i][0] = ggml_cuda_nvfp4_tiles_supported(ggml_cuda_info().devices[i].cc) ? &types[i] : nullptr;
+        }
+        initialized = true;
+    }
+    for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+        if (types[i].device == dev) {
+            return lists[i];
+        }
+    }
+    return nullptr;
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -2258,6 +2376,11 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    if (ggml_cuda_nvfp4_is_tiled(src0)) { // ROCmFPX [TAG_NVFP4_TILES]
+        ggml_cuda_mul_mat_nvfp4_tiled(ctx, src0, src1, dst, nullptr);
+        return;
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return;
     }
@@ -3033,7 +3156,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         return false;
     }
 
-    if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst)) {
+    if (!ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst) ||
+            ggml_cuda_nvfp4_is_tiled(src) || ggml_cuda_nvfp4_is_tiled(dst)) {
         return false;
     }
 
@@ -3706,7 +3830,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
-                        assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                        assert(ggml_backend_buft_is_cuda(node->src[j]->buffer->buft) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
@@ -4782,6 +4906,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (buft_ctx->device != dev_ctx->device) {
                 return false;
             }
+            // ROCmFPX [TAG_NVFP4_TILES] these buffers are only for the matrices of MUL_MAT
+            if (buft_ctx->nvfp4_tiles && !(op->op == GGML_OP_MUL_MAT && i == 0 && ggml_cuda_mul_mat_nvfp4_tiled_supported(op))) {
+                return false;
+            }
         }
     }
 
@@ -5693,6 +5821,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_upload_free") == 0) {
         return (void *) ggml_backend_cuda_upload_free;
+    }
+    if (strcmp(name, "ggml_backend_dev_get_weight_bufts") == 0) { // ROCmFPX [TAG_NVFP4_TILES]
+        return (void *) ggml_backend_cuda_device_get_weight_bufts;
     }
     if (strcmp(name, "ggml_backend_dev_sparse_attn_maskless") == 0) {
         return (void *)ggml_backend_cuda_dev_sparse_attn_maskless;

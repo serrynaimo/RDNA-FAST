@@ -84,7 +84,7 @@ static ggml_tensor * qwen4exp_draft_head_quant(const llama_model & owner_base, g
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * q = ggml_new_tensor_2d(ctx, qtype, ne0, ne1);
     ggml_set_name(q, "mtp_draft_head_q4_0");
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_buffer_get_type(head_w->buffer));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, llama_plain_buft(ggml_backend_buffer_get_type(head_w->buffer)));
     if (buf == nullptr) {
         ggml_free(ctx);
         owner->draft_heads.push_back({ head_w, nullptr, nullptr, nullptr });

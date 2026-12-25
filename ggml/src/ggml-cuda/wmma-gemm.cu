@@ -1,3 +1,4 @@
+#include "few-nvfp4.cuh"
 #include "wmma-gemm.cuh"
 #include "convert.cuh"
 
@@ -692,6 +693,7 @@ static void fp8_gemm_check(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 
 void ggml_cuda_mul_mat_wmma_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_tensor * x_scale) {
+    GGML_ASSERT(!ggml_cuda_nvfp4_is_tiled(src0)); // [TAG_NVFP4_TILES]
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (fp8_gemm_on(cc)) {
         ggml_cuda_mul_mat_fp8_gemm(ctx, src0, src1, dst, x_scale);
