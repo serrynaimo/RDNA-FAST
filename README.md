@@ -113,7 +113,7 @@ weights, with a 1.3% average accuracy loss against the BF16 model for NVFP4 and
 2.0% for the INT4 file of the comparison above, in Meta's numbers. NVFP4 takes
 no more VRAM and answers faster here, about 10% from v1.2.14 on. With the vision
 projector on the CPU, the model, Meta's drafter and 128k tokens of context stay
-in VRAM, less than 18 GB in all.
+in VRAM, about 18.1 GB in all.
 [Details](docs/models/muse-glimmer-1.5.md#what-we-learned)
 
 Decode, 450-token answers at temperature 1, the best answer of each side (LM

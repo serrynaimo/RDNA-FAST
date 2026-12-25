@@ -8,8 +8,9 @@ the more accurate one.
 **Needs:** RDNA-FAST [v1.2.13](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.13) or later (earlier versions
 answer nonsense with the NVFP4 file; the INT4 file below runs from
 [v1.2.9](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.9) on) and a 20 GB card.
-[v1.2.14](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.14) runs it faster and in 0.4 GB less VRAM. The model,
-Meta's drafter and 128k tokens of context stay in VRAM, less than 18 GB in all.
+[v1.2.14](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.14) runs it faster and in 0.4 GB less VRAM, which makes
+room for the 8-bit KV cache below; with an earlier version use `-ctk q4_0 -ctv q4_0`. The model, Meta's drafter and 128k
+tokens of context stay in VRAM, about 18.1 GB in all.
 
 ## Files
 
@@ -43,7 +44,7 @@ llama-server -m Muse-Glimmer-1.5-30B-NVFP4.gguf ^
   -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ngld 999 ^
   -dev ROCm0 -ngl 999 -fa on --jinja --load-mode mmap --gpu-keepalive-ms 2000 ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
-  -ctk q4_0 -ctv q4_0 -b 2048 -ub 1024 ^
+  -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 ^
   --spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-n-ubatch 256 ^
   --spec-draft-sampling probabilistic ^
   --ctx-checkpoints 8 --checkpoint-min-step 2048 ^
@@ -59,9 +60,11 @@ projector runs on the CPU, which leaves the VRAM for the context. Every flag is 
 
 The drafter guesses up to 15 tokens at a time from Glimmer's own hidden states, and Glimmer checks them in one pass. It
 pays on code and tool calls, and most on edits that copy text; on prose it does little. To make room for it on a 20 GB
-card, the command keeps 128k of context with 4-bit KV and processes prompts 1,024 tokens at a time (`-ub 1024`),
-and `--spec-draft-n-ubatch 256` keeps the drafter's own working memory small. Prompts lose about a sixth of their
-speed for it.
+card, the command keeps 128k of context and processes prompts 1,024 tokens at a time (`-ub 1024`), and
+`--spec-draft-n-ubatch 256` keeps the drafter's own working memory small. Prompts lose about a sixth of their speed for it.
+
+The KV cache is 8-bit because 4 bits cost accuracy on this model ([numbers](#what-we-learned)). If little else uses the
+card, `-c 163840` fits too, with 18.35 GB. If you need VRAM for other programs, `-ctk q4_0 -ctv q4_0` saves about 0.5 GB.
 
 `--spec-draft-sampling probabilistic` makes the drafter sample at the request's temperature, as Glimmer does, and Glimmer
 checks the draft by rejection sampling, which keeps the distribution of its answers. At temperature 1 answers come about
@@ -69,8 +72,8 @@ checks the draft by rejection sampling, which keeps the distribution of its answ
 
 ## Speed
 
-RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above at `-c 196608`, reasoning effort low, 14 prompts
-at temperature 1. NVFP4 on 25 December 2026, the INT4 file on 24 December (v1.2.13):
+RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, the command above with q4_0 KV at `-c 196608`, reasoning effort
+low, 14 prompts at temperature 1. NVFP4 on 25 December 2026, the INT4 file on 24 December (v1.2.13):
 
 | | NVFP4, v1.2.14 | NVFP4, v1.2.13 | INT4 Q4_K |
 | --- | ---: | ---: | ---: |
@@ -106,12 +109,12 @@ Without the drafter = n-gram drafting (`--spec-type ngram-map-k4v --spec-draft-n
 
 \* Measured with the drafter at `-c 32768`, one slot and q8_0 KV.
 
-With an 80k and a 20k-token conversation in the context at once, the VRAM stayed at 18.0 GB.
+With an 80k and a 20k-token conversation in the context at once, the VRAM stayed at 18.0 GB (128k, q4_0 KV).
 
 Against LM Studio, both on the INT4 file with the same settings, the two-agent session of the README's [Speed](../../README.md#speed)
 section takes 95 s against 136 s, and a code edit runs at 259.5 t/s against 37.1.
 
-What sampled drafts add at temperature 1, on 24 December 2026 (v1.2.11, INT4 file, `-c 196608`), 14 prompts with four seeds each:
+What sampled drafts add at temperature 1, on 24 December 2026 (v1.2.11, INT4 file, q4_0 KV, `-c 196608`), 14 prompts with four seeds each:
 
 | | Sampled drafts | Likeliest-token drafts |
 | --- | ---: | ---: |
@@ -140,10 +143,13 @@ That needs about 20 GB. Not measured on a 24 GB card yet.
   1.7-2.1 times as long as Q4_K for a draft check. RDNA-FAST decodes the weights to FP16 without rounding and multiplies
   them on the matrix cores. From v1.2.14 on it also stores them in VRAM in the order in which the GPU reads them: a
   16-token check takes 29.6 ms, against 31.7 ms before and 34.8 ms with the INT4 file.
+- **8-bit KV is worth its VRAM here.** Against a full-precision (f16) KV cache, on 32k tokens of recorded agent text,
+  q4_0 changes Glimmer's likeliest next token at 6.1% of the positions and q8_0 at 1.0%; the mean KL divergence is 0.048
+  against 0.003.
 - **Context is cheap.** Only the 13 global layers keep the whole conversation, with two KV heads each: about 3.7 KB a
-  token at q4_0 (0.5 GB for 128k), 7 KB at q8_0 (1.4 GB for 192k). The other 39 layers keep 2,048 tokens.
-- **Long context holds up, at 4-bit KV too.** A fact hidden at 21-63% of a 6k, 24k or 48k-token prompt came back every
-  time at q8_0, and at q4_0 facts at 37% of an 80k-token prompt and 70% of a 20k-token one.
+  token at q4_0 (0.5 GB for 128k), 7 KB at q8_0 (0.9 GB for 128k). The other 39 layers keep 2,048 tokens.
+- **Long context holds up.** A fact hidden at 21-63% of a 6k, 24k or 48k-token prompt came back every time at q8_0. At
+  q4_0 so did facts at 37% of an 80k-token prompt and 70% of a 20k-token one.
 - **The drafter is right most on code and copies.** Glimmer accepted 32-41% of the drafted tokens in code, 80% in an
   edit and 6-19% in prose. N-gram drafting on top (`--spec-type draft-dflash,ngram-map-k4v`) changed little.
 - **At temperature 1 the drafter should sample too.** Glimmer then accepts more of each draft: 4.2 tokens per pass
