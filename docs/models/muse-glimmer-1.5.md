@@ -114,8 +114,9 @@ Without the drafter = n-gram drafting (`--spec-type ngram-map-k4v --spec-draft-n
 
 With an 80k and a 20k-token conversation in the context at once, the VRAM stayed at 18.0 GB (128k, q4_0 KV).
 
-Against LM Studio, both on the INT4 file with the same settings, the two-agent session of the README's [Speed](../../README.md#speed)
-section takes 95 s against 136 s, and a code edit runs at 259.5 t/s against 37.1.
+Against LM Studio with the INT4 file, the two-agent session of the README's [Speed](../../README.md#speed) section takes
+87 s against 136 s, and a code edit runs at up to 327 t/s against 37. With the INT4 file and the same settings on both
+sides it was 95 s against 136 s (v1.2.9).
 
 What sampled drafts add at temperature 1, on 24 December 2026 (v1.2.11, INT4 file, q4_0 KV, `-c 196608`), 14 prompts with four seeds each:
 

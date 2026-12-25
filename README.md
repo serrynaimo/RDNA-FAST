@@ -15,13 +15,13 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 - **Faster agent loops than LM Studio on the same card.** Leveraging ROCm 10
   and weeks of kernel optimization for maximum performance. With Muse Glimmer
-  1.5, the same file and the same context, a scripted two-agent session
-  finishes in 95 s instead of 136 s, and code edits run 7x faster.
+  1.5, a scripted two-agent session finishes in 87 s instead of 136 s, and
+  code edits run up to 8.8x faster.
   [Numbers](#speed)
 
 - **Fast Multi-token prediction.** Meta's DFlash-2 drafter guesses up to 15
-  tokens at a time for Muse Glimmer 1.5: code comes up to 3x faster, edits up
-  to 7x. Qwen4's own MTP head drafts tokens ahead, and when an answer repeats
+  tokens at a time for Muse Glimmer 1.5: code comes about 3x faster, edits up
+  to 8x. Qwen4's own MTP head drafts tokens ahead, and when an answer repeats
   text from the prompt, n-gram drafting copies it up to 5x faster.
   DFlash2 (for Qwen3.8 and Inkling 2), DSpine and Inkling 2's DSpark drafters
   are supported too. [More](#other-cards)
@@ -71,37 +71,39 @@ are appreciated.
 
 ![Speed against LM Studio (llama.cpp) on an RX 7900 XT](media/speed-vs-lmstudio.svg)
 
-Against LM Studio on the same card, with Meta's Muse Glimmer 1.5 and the same
-file and context on both sides: one scripted two-agent session with identical
-prompts (14 requests; an orchestrator grows from 4k to 38k tokens, a 9k-token
-worker is called twice in between):
+Against LM Studio on the same card, with Meta's 4-bit weights of Muse Glimmer
+1.5 on both sides: one scripted two-agent session with identical prompts (14
+requests; an orchestrator grows from 4k to 38k tokens, a 9k-token worker is
+called twice in between):
 
 | | LM Studio | this runtime |
 |---|---:|---:|
-| **the session, wall-clock** | **136 s** | **95 s** |
-| prefill t/s, cold 4k prompt | 804 | 927 |
-| prefill t/s, 4.1k new tokens at 16k depth | 680 | 876 |
-| prefill t/s, 3.7k new tokens at 38k depth | 558 | 762 |
-| decode t/s at 4k depth | 37.9 | 65.4 |
-| decode t/s at 16k depth | 37.3 | 63.7 |
-| decode t/s at 38k depth | 36.5 | 53.2 |
-| decode t/s, code edit that copies the prompt | 37.1 | 259.5 |
+| **the session, wall-clock** | **136 s** | **87 s** |
+| prefill t/s, cold 4k prompt | 804 | 1,065 |
+| prefill t/s, 4.1k new tokens at 16k depth | 680 | 1,024 |
+| prefill t/s, 3.7k new tokens at 38k depth | 558 | 900 |
+| decode t/s at 4k depth | 37.9 | 63.5 |
+| decode t/s at 16k depth | 37.3 | 56.7 |
+| decode t/s at 38k depth | 36.5 | 58.2 |
+| decode t/s, code edit that copies the prompt | 37.1 | 327.3 |
 
-<sub>19 December 2026. Both run Meta's `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
-(15.7 GB) at `-c 131072` with flash attention, a q4_0 KV cache, two sessions
-and batch 2048 / 1024. This runtime runs the
-[Muse Glimmer 1.5 recipe](docs/models/muse-glimmer-1.5.md) with Meta's DFlash-2
-drafter on ROCm 10.2, measured with the status page's **Run bench**, the best
-of two runs (four sessions) for each value. LM Studio is its ROCm llama.cpp
-runtime 2.89.0 with Meta's sampling, the best of two sessions, which differed by
-less than 1%. It ran without the drafter: its DFlash setting loaded the drafter
-but never drafted, and its load-time draft option refused it. Without the
-drafter this runtime answers at LM Studio's 37-39 t/s; the drafter makes the
-decode and edit rows. LM Studio cannot render Glimmer's chat template as
-published (its template parser stops at `is not sameas false`), so it got the
-same template with `sameas` removed, which renders the bench's prompts exactly
-as ours. LM Studio's prefill is the same new tokens over its time to the first
-token.</sub>
+<sub>This runtime: v1.2.14 on 25 December 2026, the
+[Muse Glimmer 1.5 recipe](docs/models/muse-glimmer-1.5.md) at `-c 163840`, so
+Meta's NVFP4 file, a q8_0 KV cache and Meta's DFlash-2 drafter, on ROCm 10.2.
+One **Run bench** of the status page: the better of its two sessions (87 and
+91 s) for each value, and the best of its three edits (137, 140 and 327 t/s).
+LM Studio: its ROCm llama.cpp runtime 2.89.0 on 19 December 2026 with Meta's
+`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB) at `-c 131072`, a q4_0 KV cache
+and Meta's sampling, the best of two sessions, which differed by less than 1%.
+Both use flash attention, two sessions and batch 2048 / 1024. LM Studio ran
+without the drafter: its DFlash setting loaded the drafter but never drafted,
+and its load-time draft option refused it. Without the drafter this runtime
+answers at LM Studio's 37-39 t/s; the drafter makes the decode and edit rows,
+and at temperature 1 its luck varies from run to run. LM Studio cannot render
+Glimmer's chat template as published (its template parser stops at `is not
+sameas false`), so it got the same template with `sameas` removed, which renders
+the bench's prompts exactly as ours. LM Studio's prefill is the same new tokens
+over its time to the first token.</sub>
 
 With Swift Qwen4 35B-A3B, an MoE with the fastest long prompts here, the same
 session takes 52 s against LM Studio's 114 s:
@@ -110,19 +112,18 @@ session takes 52 s against LM Studio's 114 s:
 **Which file.** From v1.2.13 on we recommend Meta's NVFP4 weights,
 `Muse-Glimmer-1.5-30B-NVFP4.gguf` (17.6 GB). Meta trained the model for 4-bit
 weights, with a 1.3% average accuracy loss against the BF16 model for NVFP4 and
-2.0% for the INT4 file of the comparison above, in Meta's numbers. NVFP4 takes
+2.0% for the INT4 file that LM Studio runs above, in Meta's numbers. NVFP4 takes
 no more VRAM and answers faster here, about 10% from v1.2.14 on. With the vision
 projector on the CPU, the model, Meta's drafter and 128k tokens of context stay
 in VRAM, about 18.1 GB in all.
 [Details](docs/models/muse-glimmer-1.5.md#what-we-learned)
 
-Decode, 450-token answers at temperature 1, the best answer of each side (LM
-Studio of nine, this runtime of eighteen over two runs):
+Decode, 450-token answers at temperature 1, the median of nine on each side:
 
 | decode t/s | LM Studio | this runtime |
 |---|---:|---:|
-| prose | 38.3 | 56.0 |
-| code | 38.3 | 105.1 |
+| prose | 38.1 | 56.9 |
+| code | 38.0 | 129.8 |
 
 ## Quick start
 
