@@ -163,7 +163,7 @@ static bool ggml_backend_meta_device_supports_op(ggml_backend_dev_t dev, const g
         return false;
     }
     // [TAG_EXPERT_HANDOFF] one mailbox per device, no split rule
-    if (op->op == GGML_OP_EXPERT_HANDOFF) {
+    if (op->op == GGML_OP_EXPERT_HANDOFF || op->op == GGML_OP_KV_PAGED_ATTN) {
         return false;
     }
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;

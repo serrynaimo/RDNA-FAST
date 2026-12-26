@@ -1405,6 +1405,40 @@ public:
     ggml_tensor * rows = nullptr;
 };
 
+// [TAG_KV_PAGER] where the new rows of each paged layer go in its pool
+class llama_model_qwen4exp::llm_graph_input_kv_pages : public llm_graph_input_i {
+public:
+    llm_graph_input_kv_pages(const llama_kv_cache_context * mctx) : mctx(mctx) {}
+    virtual ~llm_graph_input_kv_pages() = default;
+
+    void set_input(const llama_ubatch * /*ubatch*/) override {
+        mctx->pager_begin();
+        for (const auto & [il, idxs] : pool_idxs) {
+            mctx->set_input_pool_idxs(idxs, il);
+        }
+        if (cells) {
+            llama_host_write(cells);
+            std::iota((int32_t *) cells->data, (int32_t *) cells->data + cells->ne[0], 0);
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+
+        bool res = true;
+        for (const auto & [il, idxs] : pool_idxs) {
+            GGML_UNUSED(il);
+            res &= idxs->ne[0] == params.ubatch.n_tokens;
+        }
+        return res && (!cells || cells->ne[0] == mctx->get_n_kv());
+    }
+
+    std::vector<std::pair<int, ggml_tensor *>> pool_idxs; // layer, I64 [n_tokens]
+    ggml_tensor * cells = nullptr;                        // I32 [n_kv] 0, 1, 2, ..: for layers that attend to every cell
+
+    const llama_kv_cache_context * mctx;
+};
+
 void llama_model_qwen4exp::graph::build_qsa_store_k(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         ggml_tensor *                           cur,
@@ -1719,6 +1753,78 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     return top_k;
 }
 
+// [TAG_KV_PAGER] The rows go into pool cells the pager chose, and one op makes the pages of the selected cells resident
+// and attends to them. It drops cells the mask hides, so it serves every selection: whole blocks (which name visible
+// cells only and need no mask), cells picked by score, and all cells of a short cache.
+ggml_tensor * llama_model_qwen4exp::graph::build_attn_paged(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             q_cur,
+        ggml_tensor *             k_cur,
+        ggml_tensor *             v_cur,
+        ggml_tensor *             top_k,
+        float                     kq_scale,
+        int                       il) {
+    if (inp->self_k_rot[il]) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+    }
+    ggml_build_forward_expand(gf, q_cur);
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    const auto * mctx_cur = inp->mctx;
+    GGML_ASSERT(mctx_cur->get_n_ranges() == 1 && mctx_cur->get_kv_off() == 0); // the selected ids are cells of the cache
+
+    if (!kv_pages_inp) {
+        auto pages = std::make_unique<llm_graph_input_kv_pages>(mctx_cur);
+        kv_pages_inp = pages.get();
+        res->add_input(std::move(pages));
+    }
+    ggml_tensor * idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+    ggml_set_input(idxs);
+    ggml_format_name(idxs, "kv_pool_idxs-%d", il);
+    kv_pages_inp->pool_idxs.emplace_back(il, idxs);
+
+    ggml_tensor * k = mctx_cur->cpy_k(ctx0, k_cur, idxs, il);
+    ggml_tensor * v = mctx_cur->cpy_v(ctx0, v_cur, idxs, il);
+    ggml_build_forward_expand(gf, k);
+    ggml_build_forward_expand(gf, v);
+    k = ggml_permute(ctx0, ggml_reshape_3d(ctx0, k, k_cur->ne[0], k_cur->ne[1], k->ne[1]), 0, 2, 1, 3);
+    v = ggml_permute(ctx0, ggml_reshape_3d(ctx0, v, v_cur->ne[0], v_cur->ne[1], v->ne[1]), 0, 2, 1, 3);
+
+    ggml_tensor * mask = inp->get_kq_mask();
+    GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == 1);
+    if (top_k) {
+        const auto qsa = qsa_inps.find((uint32_t) hparams.dsv4_compress_ratios[il]);
+        if (qsa != qsa_inps.end() && qsa->second->compact) {
+            mask = nullptr;
+        }
+    } else {
+        if (!kv_pages_inp->cells) {
+            kv_pages_inp->cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, mask->ne[0]);
+            ggml_set_input(kv_pages_inp->cells);
+            ggml_set_name(kv_pages_inp->cells, "kv_all_cells");
+        }
+        top_k = kv_pages_inp->cells;
+    }
+
+    int32_t il_pager = -1;
+    llama_kv_pager * pager = mctx_cur->get_pager(il, &il_pager);
+    ggml_tensor * cur = ggml_kv_paged_attn(ctx0, ggml_permute(ctx0, q_cur, 0, 2, 1, 3), k, v, top_k, mask,
+            pager ? pager->device() : nullptr, il_pager, kq_scale);
+    cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]);
+    ggml_build_forward_expand(gf, cur);
+    cb(cur, "kqv_out", il);
+
+    if (inp->self_v_rot[il]) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+    }
+    return cur;
+}
+
 // Dense GQA self-attention restricted to the cells that top_k names.
 // The mask build below copies the MLA sparse path in llm_graph_context::build_attn.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
@@ -2001,7 +2107,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (top_k) {
+    if (inp->mctx->is_paged(il)) {
+        cur = build_attn_paged(inp, Qcur, Kcur, Vcur, top_k, kq_scale, il);
+    } else if (top_k) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, top_k, kq_scale, il);
     } else {
         cur = build_attn(inp,

@@ -17,6 +17,9 @@ public:
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
+    // only the sizes matter, the data is not looked at
+    virtual bool sizes_only() const { return false; }
+
     void write_string(const std::string & str);
 };
 

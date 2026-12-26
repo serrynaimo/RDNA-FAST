@@ -1897,6 +1897,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
+    // [TAG_KV_PAGER]
+    cparams.sparse_kv_vram = params.sparse_kv_vram;
+    cparams.sparse_kv_ram  = params.sparse_kv_ram;
+    cparams.sparse_kv_dir  = params.sparse_kv_dir.empty() ? nullptr : params.sparse_kv_dir.c_str();
+
     cparams.moe_cache_size = params.moe_cache_size;
 
     // [TAG_EXPERT_HANDOFF]

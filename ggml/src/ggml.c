@@ -8,6 +8,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "ggml-expert-handoff.h"
+#include "ggml-kv-pager.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -1222,13 +1223,14 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATED_DELTA_NET_REPLAY",
 
     "EXPERT_HANDOFF",
+    "KV_PAGED_ATTN",
 
     "SLEEP",
 
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1343,13 +1345,14 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gated_delta_net_replay(q, k, v, g, beta, s, hist, rep)",
 
     "expert_handoff(x)",
+    "kv_paged_attn(x)",
 
     "sleep(x)",
 
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6642,6 +6645,40 @@ struct ggml_tensor * ggml_expert_handoff_join(
 
     result->op     = GGML_OP_EXPERT_HANDOFF;
     result->src[0] = y;
+
+    return result;
+}
+
+// ggml_kv_paged_attn [TAG_KV_PAGER]
+
+struct ggml_tensor * ggml_kv_paged_attn(
+        struct ggml_context  * ctx,
+        struct ggml_tensor   * q,
+        struct ggml_tensor   * k,
+        struct ggml_tensor   * v,
+        struct ggml_tensor   * ids,
+        struct ggml_tensor   * mask,
+        struct ggml_kv_pager * pager,
+        int                    layer,
+        float                  scale) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && k->type == v->type);
+    GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1);
+    GGML_ASSERT(q->ne[0] == k->ne[0] && v->ne[1] == k->ne[1] && v->ne[2] == k->ne[2] && q->ne[2] % k->ne[2] == 0);
+    GGML_ASSERT((ids->ne[1] == q->ne[1] || ids->ne[1] == 1) && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(mask == NULL || ((mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32) && mask->ne[1] >= q->ne[1]));
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, v->ne[0], q->ne[2], q->ne[1]);
+
+    ggml_set_op_params_f32(result, GGML_KV_PAGER_P_SCALE, scale);
+    ggml_expert_handoff_set_ptr(result, GGML_KV_PAGER_P_PTR_LO, GGML_KV_PAGER_P_PTR_HI, pager);
+    ggml_set_op_params_i32(result, GGML_KV_PAGER_P_LAYER, layer);
+
+    result->op     = GGML_OP_KV_PAGED_ATTN;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = ids;
+    result->src[4] = mask;
 
     return result;
 }

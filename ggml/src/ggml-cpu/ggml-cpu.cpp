@@ -444,6 +444,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32;
+        case GGML_OP_KV_PAGED_ATTN: // [TAG_KV_PAGER]
+            return false;
         case GGML_OP_CUSTOM: {
             const char * id = ggml_internal_op_id(op);
             return id == NULL || ggml_cpu_internal_op_supported(id);

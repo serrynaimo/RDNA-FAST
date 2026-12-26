@@ -25,6 +25,11 @@ struct llama_memory_params {
     llama_context_type ctx_type;
 
     llama_memory_t mem_other;
+
+    // [TAG_KV_PAGER] page the K/V rows of block-sparse attention layers, see llama_kv_paging
+    size_t       sparse_kv_vram;
+    size_t       sparse_kv_ram;
+    const char * sparse_kv_dir;
 };
 
 enum llama_memory_status {

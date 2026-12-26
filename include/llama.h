@@ -430,6 +430,12 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
+        // ROCmFPX [TAG_KV_PAGER] keep the K/V cache of block-sparse attention layers (Qwen4) in host memory and a file,
+        // with the pages in use in VRAM [EXPERIMENTAL]
+        size_t       sparse_kv_vram;  // VRAM for pages in bytes, 0 = off: all of it in VRAM
+        size_t       sparse_kv_ram;   // host memory for pages in bytes, 0 = enough for the whole cache
+        const char * sparse_kv_dir;   // directory for the pages that do not fit into host memory, NULL = none
+
         // ROCmFPX [TAG_EXPERT_HANDOFF] expert handoff: the routed experts kept in host memory are split per layer
         // between a VRAM cache of the most used ones and host threads that compute the others [EXPERIMENTAL].
         // It replaces upstream's MoE cache: moe_cache_size keeps its name and now sizes the handoff's cache.

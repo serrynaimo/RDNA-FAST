@@ -614,6 +614,11 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    // ROCmFPX [TAG_KV_PAGER] paged K/V cache of block-sparse attention layers
+    size_t      sparse_kv_vram = 0; // bytes, 0 = off
+    size_t      sparse_kv_ram  = 0; // bytes, 0 = enough for the whole cache
+    std::string sparse_kv_dir;      // NOLINT
+
     size_t moe_cache_size = 0; // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
 
     // ROCmFPX [TAG_EXPERT_HANDOFF] expert handoff

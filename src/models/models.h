@@ -3046,6 +3046,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     class llm_graph_input_qsa;
     class llm_graph_input_qsa_k;
+    class llm_graph_input_kv_pages;
 
     // --lazy-mode on-direct: pread() the lazy PLE table rows
     // host-side instead of faulting them in through the mmap; see qwen4exp.cpp
@@ -3099,6 +3100,16 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int * sections,
                             int   il);
 
+        // [TAG_KV_PAGER] attention of a layer whose K/V rows are paged; without top_k every visible cell is attended to
+        ggml_tensor * build_attn_paged(
+                llm_graph_input_attn_kv * inp,
+                ggml_tensor *             q_cur,
+                ggml_tensor *             k_cur,
+                ggml_tensor *             v_cur,
+                ggml_tensor *             top_k,
+                float                     kq_scale,
+                int                       il);
+
         // dense self-attention restricted to the cells that top_k names
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -3113,6 +3124,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         // so the layers sharing a ratio share one input set
         std::map<uint32_t, llm_graph_input_qsa *> qsa_inps;
         llm_graph_input_qsa_k * qsa_k_inp = nullptr;
+        llm_graph_input_kv_pages * kv_pages_inp = nullptr; // [TAG_KV_PAGER]
 
         // [TAG_QSA_INPUT_VIEWS] the query strips of a host input (the KQ mask, the indexer bias), one view per strip for
         // the whole graph: the scheduler uploads every distinct view of a host input on its own and keeps the uploads

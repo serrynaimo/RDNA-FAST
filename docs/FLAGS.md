@@ -80,6 +80,18 @@ cache. [More](expert-handoff.md)
 | `--resident-budget-gib N` | all that fits | at most `N` GiB for that RAM copy |
 | `--expert-copy DIR` | none | reads the experts outside VRAM and the RAM copy from copies of the model files in `DIR`, made there at load when missing or out of date ([copy the model](expert-handoff.md#copy-the-model-for-the-reads)) |
 
+## Paged K/V cache
+
+For models with block-sparse attention (Qwen4) on RDNA3 cards, experimental: the K/V cache stays in RAM or on an SSD,
+and VRAM holds the blocks in use. It helps where the cache does not fit into VRAM and costs 2-3 ms per answer token
+where it does. [More](models/qwen4-35b-a3b.md#long-contexts-with-an-8-bit-cache-page-the-kv-cache)
+
+| flag | default | what it does |
+|---|---|---|
+| `--sparse-kv-vram N` | 0, off | turns paging on with `N` MiB of VRAM for the blocks of all sparse layers; too small a value is raised to what the batch size needs |
+| `--sparse-kv-ram N` | 0, the whole cache | RAM for the cache in MiB; what does not fit goes to `--sparse-kv-dir` |
+| `--sparse-kv-dir DIR` | none | an existing folder on a fast SSD for the cache's file, which is deleted at exit |
+
 ## Environment variables
 
 **Set in the quick start:**

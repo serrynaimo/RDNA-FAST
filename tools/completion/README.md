@@ -145,6 +145,9 @@ llama-completion.exe -m models\gemma-1.1-7b-it.Q4_K_M.gguf --ignore-eos -n -1
 | `-ot, --override-tensor <tensor name pattern>=<buffer type>,...` | override tensor buffer type<br/>(env: LLAMA_ARG_OVERRIDE_TENSOR) |
 | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
 | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
+| `--sparse-kv-vram N` | block-sparse attention (Qwen4): keep the K/V cache in host memory, with N MiB of it in VRAM at a time<br/>(default: 0 = all of it in VRAM)<br/>(env: LLAMA_ARG_SPARSE_KV_VRAM) |
+| `--sparse-kv-ram N` | with --sparse-kv-vram: host memory for the K/V cache in MiB, the rest goes to --sparse-kv-dir<br/>(default: 0 = the whole cache)<br/>(env: LLAMA_ARG_SPARSE_KV_RAM) |
+| `--sparse-kv-dir DIR` | with --sparse-kv-ram: a directory on a fast SSD for the K/V cache's file (deleted at exit)<br/>(env: LLAMA_ARG_SPARSE_KV_DIR) |
 | `--moe-cache-mib N` | expert handoff (see --expert-cache) with a VRAM expert cache of N MiB (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
 | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |

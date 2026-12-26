@@ -91,6 +91,7 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx, const 
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/expert-handoff.cuh"
+#include "ggml-cuda/kv-pager.cuh"
 #include "ggml-cuda/upload-engine.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
@@ -3037,6 +3038,9 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
         case GGML_OP_EXPERT_HANDOFF:
             ggml_cuda_op_expert_handoff(ctx, dst);
             break;
+        case GGML_OP_KV_PAGED_ATTN:
+            ggml_cuda_op_kv_paged_attn(ctx, dst);
+            break;
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;
@@ -3240,6 +3244,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
+        }
+
+        // [TAG_KV_PAGER] waits for the host within the op, and what it runs depends on the answer
+        if (node->op == GGML_OP_KV_PAGED_ATTN) {
+            use_cuda_graph = false;
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
@@ -5483,6 +5492,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return !GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[dev_ctx->device].cc);
         case GGML_OP_EXPERT_HANDOFF: // [TAG_EXPERT_HANDOFF] shapes and types are checked when the op is made
             return true;
+        case GGML_OP_KV_PAGED_ATTN: // [TAG_KV_PAGER]
+            return ggml_cuda_kv_paged_attn_supported(dev_ctx->device, op);
         case GGML_OP_DSV4_HC_COMB:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;

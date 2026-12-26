@@ -3743,6 +3743,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
+                        llama_kv_paging paging;
+                        paging.vram_bytes = params.sparse_kv_vram;
+                        paging.ram_bytes  = params.sparse_kv_ram;
+                        paging.dir        = params.sparse_kv_dir ? params.sparse_kv_dir : "";
+                        paging.n_batch    = cparams.n_ubatch;
+                        paging.n_ids      = std::min<uint32_t>(cparams.n_ctx_seq, hparams.indexer_top_k + 3);
+                        // only this graph attends through the pager
+                        paging.filter     = [&](uint32_t il) { return arch == LLM_ARCH_QWEN4EXP && hparams.dsv4_compress_ratios[il] > 0; };
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* attn_type_k       */ params.type_k,
@@ -3761,7 +3769,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* paging            */ &paging);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

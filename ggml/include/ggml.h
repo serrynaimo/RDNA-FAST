@@ -474,6 +474,7 @@ extern "C" {
         GGML_OP_GATED_DELTA_NET_REPLAY,
 
         GGML_OP_EXPERT_HANDOFF, // ROCmFPX [TAG_EXPERT_HANDOFF], see ggml-expert-handoff.h
+        GGML_OP_KV_PAGED_ATTN,  // ROCmFPX [TAG_KV_PAGER], see ggml-kv-pager.h
 
         GGML_OP_SLEEP,
 
@@ -2528,6 +2529,26 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * y,
             const struct ggml_expert_handoff_params * params);
+
+    // ROCmFPX [TAG_KV_PAGER] attention over selected cells of a cache whose rows are paged (protocol in
+    // ggml-kv-pager.h): k and v are the layer's pool of pages, ids and mask address cells of the whole cache.
+    //   q    : [n_embd_head, n_queries, n_head]          F32
+    //   k, v : [n_embd_head, n_pool_cells, n_head_kv]    the pool, after the rows of this batch were written
+    //   ids  : [n_ids, n_queries or 1]                   I32 the cells each query (or every one) attends to, negative: none
+    //   mask : [>= n_cells, >= n_queries] or NULL        F16 or F32, -inf: the query skips this cell (nothing is added)
+    //   res  : [n_embd_head, n_head, n_queries]          F32
+    // layer: index among the pager's layers
+    struct ggml_kv_pager;
+    GGML_API struct ggml_tensor * ggml_kv_paged_attn(
+            struct ggml_context  * ctx,
+            struct ggml_tensor   * q,
+            struct ggml_tensor   * k,
+            struct ggml_tensor   * v,
+            struct ggml_tensor   * ids,
+            struct ggml_tensor   * mask,
+            struct ggml_kv_pager * pager,
+            int                    layer,
+            float                  scale);
 
     // DSA lightning indexer
     //

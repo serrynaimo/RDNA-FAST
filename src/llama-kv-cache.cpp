@@ -58,6 +58,58 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
     }
 }
 
+// [TAG_KV_PAGER] the pages per layer that fit into the budget; 0: do not page (with the reason in the log).
+// layers: the layers to page, which need rows of one size and kernels that attend to selected cells
+static uint32_t kv_paging_slots(
+        const llama_model & model, const llama_hparams & hparams, const llama_kv_paging & paging, std::vector<uint32_t> & layers,
+        ggml_type type_k, ggml_type type_v, bool v_trans, bool offload, uint32_t n_stream, uint32_t kv_size) {
+    if (paging.vram_bytes == 0 || layers.empty()) {
+        return 0;
+    }
+    const char * why = nullptr;
+    if (n_stream != 1) {
+        why = "it needs a unified cache (--kv-unified)";
+    } else if (v_trans || !offload) {
+        why = "it needs flash attention and the K/V cache on the GPU";
+    } else if (kv_size % 4 != 0) {
+        why = "the context size is not a multiple of 4";
+    }
+    const uint32_t il0 = layers[0];
+    const size_t k_row = ggml_row_size(type_k, hparams.n_embd_k_gqa(il0));
+    const size_t v_row = ggml_row_size(type_v, hparams.n_embd_v_gqa(il0));
+    for (const uint32_t il : layers) {
+        if (why) {
+            break;
+        }
+        using caps_t = uint32_t (*)(ggml_backend_dev_t, int64_t, int64_t, ggml_type, ggml_type);
+        auto * reg  = ggml_backend_dev_backend_reg(model.dev_layer(il));
+        auto   caps = (caps_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_qsa_caps");
+        if (!caps || !ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_mapped_alloc") ||
+                !(caps(model.dev_layer(il), hparams.n_embd_head_k(il), hparams.n_head(il)/hparams.n_head_kv(il), type_k, type_v) & 1)) {
+            why = "the GPU has no kernels for it (RDNA3 has, with f16, q8_0 or q4_0 K and V of one type)";
+        } else if (hparams.n_embd_k_gqa(il) != hparams.n_embd_k_gqa(il0) || hparams.n_embd_v_gqa(il) != hparams.n_embd_v_gqa(il0)) {
+            why = "the layers differ in size";
+        }
+    }
+    if (why) {
+        LLAMA_LOG_WARN("%s: the K/V cache is not paged: %s\n", __func__, why);
+        return 0;
+    }
+    const size_t   page_bytes = 4*(k_row + v_row);
+    const uint32_t least = (uint32_t) llama_kv_pager::min_slots((int32_t) paging.n_batch, (int32_t) paging.n_ids);
+    uint32_t n_slots = (uint32_t) std::min<size_t>(65535, paging.vram_bytes/(layers.size()*page_bytes));
+    if (n_slots < least) {
+        LLAMA_LOG_WARN("%s: the page pools take %.0f MiB, the least that works with this batch size (asked for: %.0f MiB)\n", __func__,
+                least*layers.size()*page_bytes/1024.0/1024.0, paging.vram_bytes/1024.0/1024.0);
+        n_slots = least;
+    }
+    if (n_slots >= kv_size/4) {
+        LLAMA_LOG_INFO("%s: the K/V cache is not paged: all of it fits into the VRAM set aside for pages\n", __func__);
+        return 0;
+    }
+    return n_slots;
+}
+
 //
 // llama_kv_cache
 //
@@ -79,7 +131,8 @@ llama_kv_cache::llama_kv_cache(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
-             const char *   name_tag) :
+             const char *   name_tag,
+    const llama_kv_paging * paging) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_pad(n_pad), n_swa(n_swa), swa_type(swa_type),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -114,7 +167,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*(1 + n_stream)*n_layer + 1)*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -161,6 +214,21 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool is_mla = hparams.is_mla();
+
+    // [TAG_KV_PAGER]
+    std::vector<uint32_t> paged_layers;
+    if (paging && !is_mla && !other) {
+        for (uint32_t il = 0; il < n_layer; il++) {
+            if (hparams.has_kv(il) && (!filter || filter(il)) && paging->filter(il)) {
+                paged_layers.push_back(il);
+            }
+        }
+    }
+    const uint32_t n_slots = paging ? kv_paging_slots(model, hparams, *paging, paged_layers, type_k, type_v, v_trans, offload, n_stream, kv_size) : 0;
+    if (n_slots == 0) {
+        paged_layers.clear();
+    }
+    std::map<ggml_backend_buffer_type_t, std::vector<uint32_t>, ggml_backend_buft_comparator> paged_bufts;
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -230,8 +298,11 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        const bool     paged   = std::find(paged_layers.begin(), paged_layers.end(), il) != paged_layers.end();
+        const uint32_t n_cells = paged ? n_slots*4 : kv_size;
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, n_cells, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, n_cells, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -240,13 +311,25 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, n_cells, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, n_cells, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+
+        if (paged) {
+            layers.back().paged = true;
+            paged_bufts[buft].push_back(il);
+        }
+    }
+
+    // [TAG_KV_PAGER] the page tables
+    std::map<ggml_backend_buffer_type_t, ggml_tensor *, ggml_backend_buft_comparator> page_tables;
+    for (const auto & [buft, ils] : paged_bufts) {
+        page_tables[buft] = ggml_new_tensor_1d(ctx_for_buft(buft), GGML_TYPE_I32, (int64_t) ils.size()*(kv_size/4));
+        ggml_format_name(page_tables[buft], "cache_pages");
     }
 
     if (reuse) {
@@ -292,6 +375,39 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_clear(buf, 0);
         ctxs_bufs.emplace_back(std::move(ctx), buf);
+    }
+
+    // [TAG_KV_PAGER]
+    for (const auto & [buft, ils] : paged_bufts) {
+        if (hparams.no_alloc) {
+            break;
+        }
+        ggml_backend_dev_t dev = model.dev_layer(ils[0]);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+
+        llama_kv_pager_params pp;
+        pp.n_layer    = (int32_t) ils.size();
+        pp.n_cells    = (int32_t) kv_size;
+        pp.n_slots    = (int32_t) n_slots;
+        pp.n_batch    = (int32_t) paging->n_batch;
+        pp.k_row      = ggml_row_size(type_k, hparams.n_embd_k_gqa(ils[0]));
+        pp.v_row      = ggml_row_size(type_v, hparams.n_embd_v_gqa(ils[0]));
+        pp.ram_bytes  = paging->ram_bytes*ils.size()/paged_layers.size();
+        pp.dir        = paging->dir;
+        pp.table      = (int32_t *) page_tables[buft]->data;
+        pp.host_alloc = (void * (*)(size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_mapped_alloc");
+        pp.host_free  = (void   (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_mapped_free");
+        pagers.push_back(std::make_unique<llama_kv_pager>(pp));
+
+        for (size_t i = 0; i < ils.size(); ++i) {
+            auto & layer = layers[map_layer_ids[ils[i]]];
+            layer.i_pager  = (int32_t) pagers.size() - 1;
+            layer.il_pager = (int32_t) i;
+        }
+        const llama_kv_pager & pager = *pagers.back();
+        LLAMA_LOG_INFO("%s: %10s paged K/V of %zu layers: %u of %u pages per layer in VRAM, %.0f MiB in host memory, %.0f MiB in a file%s%s\n", __func__,
+                ggml_backend_dev_name(dev), ils.size(), n_slots, kv_size/4, pager.ram_bytes()/1024.0/1024.0, pager.file_bytes()/1024.0/1024.0,
+                pager.file_bytes() ? " in " : "", pager.file_bytes() ? paging->dir.c_str() : "");
     }
 
     {
@@ -458,6 +574,9 @@ void llama_kv_cache::clear(bool data) {
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+        for (auto & pager : pagers) {
+            pager->clear();
         }
     }
 }
@@ -1555,6 +1674,64 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+// [TAG_KV_PAGER]
+bool llama_kv_cache::is_paged(int32_t il) const {
+    return layers[map_layer_ids.at(il)].paged;
+}
+
+llama_kv_pager * llama_kv_cache::get_pager(int32_t il, int32_t * il_pager) const {
+    const auto & layer = layers[map_layer_ids.at(il)];
+    if (il_pager) {
+        *il_pager = layer.il_pager;
+    }
+    return layer.i_pager >= 0 ? pagers[layer.i_pager].get() : nullptr;
+}
+
+void llama_kv_cache::pager_begin(const slot_info & sinfo) const {
+    GGML_ASSERT(sinfo.n_stream() == 1);
+    for (const auto & pager : pagers) {
+        pager->begin(sinfo.idxs[0].data(), (int32_t) sinfo.idxs[0].size());
+    }
+}
+
+void llama_kv_cache::set_input_pool_idxs(ggml_tensor * dst, int32_t il, const slot_info & sinfo) const {
+    int32_t il_pager;
+    const llama_kv_pager * pager = get_pager(il, &il_pager);
+    const auto & idxs = sinfo.idxs[0];
+    GGML_ASSERT(pager && dst->ne[0] == (int64_t) idxs.size());
+
+    llama_host_write(dst);
+    int64_t * data = (int64_t *) dst->data;
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        data[i] = pager->pool_cell(il_pager, idxs[i]);
+    }
+}
+
+// rows of a paged layer to and from a state, through a buffer
+static void kv_pager_write_state(llama_io_write_i & io, llama_kv_pager & pager, int32_t il, uint32_t first, uint32_t n, bool v, size_t row) {
+    const uint32_t step = (uint32_t) std::max<size_t>(1, (8u << 20)/row);
+    std::vector<uint8_t> buf;
+    for (uint32_t i = 0; i < n; i += step) {
+        const uint32_t m = std::min(step, n - i);
+        buf.resize(m*row);
+        if (!io.sizes_only()) {
+            pager.read_rows(il, first + i, m, v, buf.data());
+        }
+        io.write(buf.data(), m*row);
+    }
+}
+
+static void kv_pager_read_state(llama_io_read_i & io, llama_kv_pager & pager, int32_t il, uint32_t first, uint32_t n, bool v, size_t row) {
+    const uint32_t step = (uint32_t) std::max<size_t>(1, (8u << 20)/row);
+    std::vector<uint8_t> buf;
+    for (uint32_t i = 0; i < n; i += step) {
+        const uint32_t m = std::min(step, n - i);
+        buf.resize(m*row);
+        io.read(buf.data(), m*row);
+        pager.write_rows(il, first + i, m, v, buf.data());
+    }
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -1665,6 +1842,8 @@ std::vector<llama_kv_cache::kv_range> llama_kv_cache::get_kv_ranges(const slot_i
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_off) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+    GGML_ASSERT(!layers[ikv].paged && "the layer's K/V rows are paged");
+
     auto * k = layers[ikv].k;
 
     const uint64_t kv_size      = get_size();
@@ -1684,6 +1863,8 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_off) const {
     const int32_t ikv = map_layer_ids.at(il);
+
+    GGML_ASSERT(!layers[ikv].paged && "the layer's K/V rows are paged");
 
     auto * v = layers[ikv].v;
 
@@ -2705,6 +2886,10 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         for (const auto & range : cr.data) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
+            if (layer.paged) { // [TAG_KV_PAGER]
+                kv_pager_write_state(io, *pagers.at(layer.i_pager), layer.il_pager, range.first, range_size, false, k_size_row);
+                continue;
+            }
             io.write_tensor(k, range.first * k_size_row, buf_size);
         }
     }
@@ -2732,6 +2917,10 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             for (const auto & range : cr.data) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * v_size_row;
+                if (layer.paged) {
+                    kv_pager_write_state(io, *pagers.at(layer.i_pager), layer.il_pager, range.first, range_size, true, v_size_row);
+                    continue;
+                }
                 io.write_tensor(v, range.first * v_size_row, buf_size);
             }
         }
@@ -3035,6 +3224,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         for (const auto & r : runs) {
+            if (layer.paged) { // [TAG_KV_PAGER]
+                kv_pager_read_state(io, *pagers.at(layer.i_pager), layer.il_pager, r.from, r.to - r.from, false, k_size_row);
+                continue;
+            }
             io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
         }
     }
@@ -3069,6 +3262,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             }
 
             for (const auto & r : runs) {
+                if (layer.paged) {
+                    kv_pager_read_state(io, *pagers.at(layer.i_pager), layer.il_pager, r.from, r.to - r.from, true, v_size_row);
+                    continue;
+                }
                 io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
             }
         }
@@ -3175,6 +3372,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
+        if (layer.paged) {
+            continue; // [TAG_KV_PAGER] only selected, visible cells are read there
+        }
+
         auto * k = layer.k_stream[strm];
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
@@ -3194,7 +3395,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
         auto * v = layer.v_stream[strm];
-        if (!v) {
+        if (!v || layer.paged) {
             continue;
         }
 
@@ -3366,6 +3567,23 @@ ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) cons
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur], kv_off);
+}
+
+// [TAG_KV_PAGER]
+bool llama_kv_cache_context::is_paged(int32_t il) const {
+    return kv->is_paged(il);
+}
+
+llama_kv_pager * llama_kv_cache_context::get_pager(int32_t il, int32_t * il_pager) const {
+    return kv->get_pager(il, il_pager);
+}
+
+void llama_kv_cache_context::pager_begin() const {
+    kv->pager_begin(sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_pool_idxs(ggml_tensor * dst, int32_t il) const {
+    kv->set_input_pool_idxs(dst, il, sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

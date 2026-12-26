@@ -595,7 +595,13 @@ llama_context::llama_context(
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+            /*.sparse_kv_vram =*/ params.sparse_kv_vram,
+            /*.sparse_kv_ram  =*/ params.sparse_kv_ram,
+            /*.sparse_kv_dir  =*/ params.sparse_kv_dir,
         };
+        if (params.sparse_kv_vram > 0 && (model.arch != LLM_ARCH_QWEN4EXP || hparams.indexer_head_size == 0)) {
+            LLAMA_LOG_WARN("%s: this model has no block-sparse attention: its K/V cache is not paged\n", __func__);
+        }
 
         memory.reset(model.create_memory(params_mem, cparams));
     }
@@ -637,7 +643,8 @@ llama_context::llama_context(
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
             cparams.moe_cache_size == 0 && // not supported by the expert handoff (one mailbox, one stream)
-            cparams.expert_cache == 0;
+            cparams.expert_cache == 0 &&
+            params.sparse_kv_vram == 0; // [TAG_KV_PAGER] the pager sees one batch at a time
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -1027,7 +1034,8 @@ void llama_context::sched_reserve() {
     }
 
     // only the recreate above uses the memory parameters
-    params_mem.mem_other = nullptr;
+    params_mem.mem_other     = nullptr;
+    params_mem.sparse_kv_dir = nullptr;
 
     // reserve worst-case graph
     int n_splits_pp        = -1;
@@ -4877,6 +4885,9 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.sparse_kv_vram              =*/ 0,
+        /*.sparse_kv_ram               =*/ 0,
+        /*.sparse_kv_dir               =*/ nullptr,
         /*.moe_cache_size              =*/ 0,
         /*.expert_cache                =*/ 0,
         /*.vram_reserve_mib            =*/ -1,

@@ -2875,6 +2875,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+    // ROCmFPX [TAG_KV_PAGER]
+    add_opt(common_arg(
+        {"--sparse-kv-vram"}, "N",
+        "block-sparse attention (Qwen4): keep the K/V cache in host memory, with N MiB of it in VRAM at a time\n"
+        "(default: 0 = all of it in VRAM)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.sparse_kv_vram = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_SPARSE_KV_VRAM"));
+    add_opt(common_arg(
+        {"--sparse-kv-ram"}, "N",
+        "with --sparse-kv-vram: host memory for the K/V cache in MiB, the rest goes to --sparse-kv-dir\n"
+        "(default: 0 = the whole cache)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.sparse_kv_ram = (size_t) value*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_SPARSE_KV_RAM"));
+    add_opt(common_arg(
+        {"--sparse-kv-dir"}, "DIR",
+        "with --sparse-kv-ram: a directory on a fast SSD for the K/V cache's file (deleted at exit)",
+        [](common_params & params, const std::string & value) {
+            params.sparse_kv_dir = value;
+        }
+    ).set_env("LLAMA_ARG_SPARSE_KV_DIR"));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
         "expert handoff (see --expert-cache) with a VRAM expert cache of N MiB (default: 0, disabled)",

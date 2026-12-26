@@ -4,7 +4,9 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "llama-kv-pager.h"
 
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -12,6 +14,18 @@ struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
 struct llama_context;
+
+// [TAG_KV_PAGER] keep the rows of some layers in host memory (and a file), with a pool of pages in VRAM.
+// These layers have no K/V tensors over all cells: get_k() / get_v() do not work, attention goes through get_pager()
+struct llama_kv_paging {
+    size_t      vram_bytes = 0; // the pools of all layers together, 0 = no paging
+    size_t      ram_bytes  = 0; // host memory, 0 = enough for every cell
+    std::string dir;            // for the file, if host memory does not hold every cell
+    uint32_t    n_batch    = 0; // most tokens per ubatch
+    uint32_t    n_ids      = 0; // most cells a query attends to
+
+    llama_memory_i::layer_filter_cb filter; // the paged layers
+};
 
 //
 // llama_kv_cache
@@ -114,7 +128,8 @@ public:
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
         // a model can hold more than one cache, so the tensor names have to stay unique
-                 const char *   name_tag = "");
+                 const char *   name_tag = "",
+        const llama_kv_paging * paging   = nullptr);
 
     ~llama_kv_cache() = default;
 
@@ -166,6 +181,14 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+
+    // [TAG_KV_PAGER] the K/V tensors of a paged layer are its pool: cpy_k() / cpy_v() return it
+    bool is_paged(int32_t il) const;
+    // nullptr if there is no memory behind this cache; il_pager: the layer's index in the pager
+    llama_kv_pager * get_pager(int32_t il, int32_t * il_pager = nullptr) const;
+    // give the cells of a ubatch slots in every pool, then set each layer's rows for cpy_k() / cpy_v()
+    void pager_begin(const slot_info & sinfo) const;
+    void set_input_pool_idxs(ggml_tensor * dst, int32_t il, const slot_info & sinfo) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -313,6 +336,11 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // [TAG_KV_PAGER] k and v are the layer's pool, the cells are in pagers[i_pager] (none yet without memory)
+        bool    paged    = false;
+        int32_t i_pager  = -1;
+        int32_t il_pager = -1; // the layer's index there
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -381,6 +409,9 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // [TAG_KV_PAGER] one pager per device, over the page table tensors in ctxs_bufs
+    std::vector<std::unique_ptr<llama_kv_pager>> pagers;
 
     size_t total_size() const;
 
@@ -485,6 +516,12 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+
+    // [TAG_KV_PAGER] see llama_kv_cache
+    bool is_paged(int32_t il) const;
+    llama_kv_pager * get_pager(int32_t il, int32_t * il_pager = nullptr) const;
+    void pager_begin() const;
+    void set_input_pool_idxs(ggml_tensor * dst, int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory

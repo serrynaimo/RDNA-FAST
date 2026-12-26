@@ -3055,7 +3055,8 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     //TODO: call the remote backend and cache the results
     // the remote may run a backend without the replay op; it is only asked for where it is known to exist
     // [TAG_EXPERT_HANDOFF] the handoff mailbox is memory of this process
-    return op->op != GGML_OP_GATED_DELTA_NET_REPLAY && op->op != GGML_OP_EXPERT_HANDOFF;
+    return op->op != GGML_OP_GATED_DELTA_NET_REPLAY && op->op != GGML_OP_EXPERT_HANDOFF &&
+        op->op != GGML_OP_KV_PAGED_ATTN;
 }
 
 static bool ggml_backend_rpc_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {

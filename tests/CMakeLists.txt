@@ -358,6 +358,9 @@ llama_build(test-backend-allreduce.cpp)
 
 # ROCmFPX [TAG_EXPERT_HANDOFF] the expert handoff protocol against a plain MoE layer (CPU backend, plus the GPU with --gpu)
 llama_build(test-expert-handoff.cpp)
+# ROCmFPX [TAG_KV_PAGER] the paged K/V cache (the op with --gpu). The pager is internal to libllama, so it is compiled in
+llama_build_and_test(test-kv-pager.cpp ${PROJECT_SOURCE_DIR}/src/llama-kv-pager.cpp)
+llama_build(test-kv-paging.cpp) # a tiny Qwen4 with and without paging, on the GPU
 llama_build_and_test(test-sleep.cpp)
 llama_build_and_test(test-backend-sched.cpp)
 
