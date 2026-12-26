@@ -103,6 +103,70 @@ this machine: with fewer the model spills out of VRAM, its MoE expert cache fits
 on the CPU, which answer slower, and MTP drafting does not fit in the 32 GB of RAM. The edit row is n-gram drafting,
 the best of three edits; LM Studio's settings offer no n-gram drafting.</sub>
 
+## Long contexts with an 8-bit cache: page the K/V cache
+
+Experimental and off by default; it needs a build newer than v1.2.14.
+
+Each of Qwen4's ten sparse-attention layers reads at most 512 blocks of 4 tokens (and up to 3 single ones) per token,
+however long the conversation is. So the K and V rows need not all be in VRAM: with `--sparse-kv-vram N` they live in
+RAM, or in a file on the SSD, and N MiB of VRAM hold the blocks in use. The index that picks the blocks stays in VRAM,
+0.34 GB at 128k. In the command above, change the cache types and add one flag:
+
+```
+  -ctk q8_0 -ctv q8_0 --sparse-kv-vram 320 ^
+```
+
+To keep most of it on the SSD instead of in RAM, add two more; the folder has to exist:
+
+```
+  --sparse-kv-ram 512 --sparse-kv-dir D:\llama-cache ^
+```
+
+RX 7900 XT 20 GB, 26 December 2026, 128k of context with an 8-bit cache, one slot, no drafting, one run each:
+
+| | all in VRAM | 320 MiB, rest in RAM | 640 MiB, rest in RAM | 320 MiB, 512 MiB of RAM, rest on the SSD |
+|---|---:|---:|---:|---:|
+| prompt to 12k tokens | 2,079 t/s | 2,106 | 2,110 | 2,115 |
+| prompt from 12k to 60k | 2,432 t/s | 2,406 | 2,430 | 2,338 |
+| prompt from 60k to 120k | 837 t/s | 2,058 | 2,190 | 1,775 |
+| answer at 12k | 64.6 t/s | 55.8 | 54.9 | 57.3 |
+| answer at 60k | 69.6 t/s | 61.1 | 60.5 | 57.8 |
+| answer at 120k | 51.3 t/s | 55.2 | 54.7 | 47.1 |
+
+<sub>Answers are 128 greedy tokens right after the prompt, before the expert cache has adapted to the conversation, so they
+are slower than those under [Speed](#speed); compare the columns with each other.</sub>
+
+**Where it works best**
+
+- **An 8-bit cache in conversations beyond about 100k tokens on a 20 GB card.** All in VRAM, the 8-bit cache no longer
+  fits from about 105k tokens on: Windows moves part of the VRAM to system RAM, and a batch of 4,096 prompt tokens takes
+  14 s instead of 2. Paged, it stays at full speed to the end. What 8 bits gain over 4 on Qwen4 is not measured; on
+  [Muse Glimmer 1.5](muse-glimmer-1.5.md) the 4-bit cache costs accuracy.
+- **Probably where the cache is far larger than the part in use,** none of it measured yet: contexts beyond 128k,
+  several long conversations on one `--kv-unified` pool, and a 16-bit cache (2.7 GB at 128k).
+
+**Where to leave it off**
+
+- **Below about 100k tokens, or with the 4-bit cache of the command above.** The 4-bit cache takes 0.8 GB at 128k and
+  fits: on the same day it read the prompt from 60k to 120k at 2,186 t/s. Paging adds 2-3 ms to every answer token,
+  because the CPU looks up the blocks for each sparse layer while the GPU waits: up to 60k, answers were 11-17% slower.
+- **Other cards and models.** It needs an RDNA3 card (RX 7000), flash attention, K and V of the same type (`f16`, `q8_0`
+  or `q4_0`) and, with several slots, `--kv-unified`. Otherwise the server logs the reason and keeps the cache in VRAM.
+  RDNA3.5 APUs have the kernels too, but their graphics memory is the same RAM, so nothing is gained there.
+  Models without block-sparse attention read their whole cache for every token, so there is nothing to page.
+  Conversations with images have not been tested with it.
+
+**How to set it**
+
+- **320 MiB is enough.** 640 MiB made long prompts 6% faster and answers no faster. The least depends on the batch, about
+  170 MiB with `-ub 4096` and an 8-bit cache; a smaller value is raised to it. `--expert-cache auto` fills the VRAM this
+  frees with experts: 7,208 instead of 6,690 of the 10,240.
+- **RAM first, the SSD only when RAM is short.** The whole cache takes 1.5 GB of RAM at 128k with 8 bits, 0.8 GB with 4.
+  From the SSD, prompts at 60k-120k were 14% slower than from RAM and answers there 3 ms per token slower.
+- **For the SSD, a drive with fast random reads.** Blocks are read in pieces of 4.6 KB: a Crucial P5 Plus read 1,000 of
+  them in 5 ms, while a P3 Plus took up to 4.6 ms for a single one after large writes. The file is as large as the whole
+  cache and is deleted when the server stops. Use a folder without NTFS compression.
+
 ## What we learned
 
 - **Expert handoff makes 128k fit.** Without its n-gram table the Q4_K_XL holds 24.7 GB of weights, more than the
