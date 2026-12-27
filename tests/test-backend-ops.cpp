@@ -306,6 +306,12 @@ static double nmse(const float * a, const float * b, size_t n) {
         float a_i = a[i];
         float b_i = b[i];
 
+        // the same infinity on both sides (checked before this by the comparison) is no error: as inf - inf = NaN it would
+        // make the whole result NaN, and a NaN is never above the limit, so a masked output passed whatever its values were
+        if (std::isinf(a_i) && a_i == b_i) {
+            continue;
+        }
+
         mse_a_b += (a_i - b_i) * (a_i - b_i);
         mse_a_0 += a_i * a_i;
     }
