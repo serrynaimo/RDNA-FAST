@@ -280,8 +280,8 @@ llama_context::llama_context(
             cparams.ctx_other = params.ctx_other;
         }
 
-        // draft reads the concatenated target layer features
-        if (params.ctx_other) {
+        // draft reads the concatenated target layer features; ROCmFPX: Qwen4's MTP head reads the target's last hidden state
+        if (params.ctx_other && model.arch != LLM_ARCH_QWEN4EXP) {
             const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
 
             for (const auto id : model.target_layer_ids) {

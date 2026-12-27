@@ -902,6 +902,32 @@ static int test_qwen4exp_split_ple(const size_t seed, const float stdev) {
                 throw std::runtime_error("qwen4exp MTP fixture produced non-finite logits");
             }
         }
+        // the server makes the draft context with the target context as ctx_other, on a head with weights of its own too
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_ubatch        = 64;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+        ctx_params.ctx_other       = target.second.get();
+        llama_context_ptr with_other(llama_init_from_model(draft.first.get(), ctx_params));
+        if (!with_other) {
+            std::fprintf(stderr, "FAIL MTP draft context with the target as ctx_other on %s\n", ggml_backend_dev_name(dev));
+            return 1;
+        }
+        llama_set_embeddings_nextn(with_other.get(), true, true);
+        common_batch batch_other(with_other.get());
+        const int32_t idx_other = batch_other.add(tokens[1], 0, 0, true);
+        batch_other.set_embd_state(idx_other, { hidden.data(), 1, (size_t) n_embd });
+        if (llama_process(with_other.get(), LLAMA_PROCESS_TYPE_DECODE, batch_other.get()) != 0) {
+            throw std::runtime_error("qwen4exp MTP decode with ctx_other failed");
+        }
+        const std::vector<float> want(draft_logits, draft_logits + 128);
+        const float * other_logits = llama_get_logits_ith(with_other.get(), 0);
+        if (!(nmse(want, std::vector<float>(other_logits, other_logits + 128)) <= 1e-6)) {
+            std::fprintf(stderr, "FAIL MTP draft logits with the target as ctx_other on %s\n", ggml_backend_dev_name(dev));
+            return 1;
+        }
         std::printf("PASS MTP target hidden extraction and draft decode on %s\n", ggml_backend_dev_name(dev));
     }
     return 0;
