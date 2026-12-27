@@ -109,13 +109,13 @@ With Swift Qwen4 35B-A3B, an MoE with the fastest long prompts here, the same
 session takes 52 s against LM Studio's 114 s:
 [chart and numbers](docs/models/qwen4-35b-a3b.md#against-lm-studio).
 
-**Which file.** From v1.2.13 on we recommend Meta's NVFP4 weights,
+**Which file.** We recommend Meta's NVFP4 weights,
 `Muse-Glimmer-1.5-30B-NVFP4.gguf` (17.6 GB). Meta trained the model for 4-bit
 weights, with a 1.3% average accuracy loss against the BF16 model for NVFP4 and
 2.0% for the INT4 file that LM Studio runs above, in Meta's numbers. NVFP4 takes
-no more VRAM and answers faster here, about 10% from v1.2.14 on. With the vision
-projector on the CPU, the model, Meta's drafter and 128k tokens of context stay
-in VRAM, about 18.1 GB in all.
+no more VRAM and answers about 10% faster here. With the vision projector on the
+CPU, the model, Meta's drafter and 128k tokens of context stay in VRAM, about
+18.1 GB in all.
 [Details](docs/models/muse-glimmer-1.5.md#what-we-learned)
 
 Decode, 450-token answers at temperature 1, the median of nine on each side:
