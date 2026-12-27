@@ -1119,5 +1119,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    // selected cells without a mask: only the qsa kernels read them (see ggml_cuda_flash_attn_ext)
+    if (!dst->src[3] && dst->src[5]) {
+        return ggml_cuda_flash_attn_ext_qsa_decode_supported(device, dst) || ggml_cuda_flash_attn_ext_qsa_supported(device, dst);
+    }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
