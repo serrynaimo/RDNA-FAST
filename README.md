@@ -221,10 +221,10 @@ switch in [Environment variables](docs/FLAGS.md#environment-variables).
   `-DCMAKE_HIP_ARCHITECTURES` (several separated by `;`): `gfx1100` RX 7900 XT
   / XTX / GRE, `gfx1101` RX 7800 XT / 7700 XT, `gfx1102` RX 7600, `gfx1103`
   Radeon 780M / 760M, `gfx1150` Radeon 890M / 880M, `gfx1152` Radeon 860M,
-  `gfx1151` Ryzen AI Max, `gfx1200` RX 9060 XT, `gfx1201` RX 9070 (XT) and AI
-  PRO R9700. Checked to build: gfx1100, gfx1151 and gfx1201 (on RDNA4 the
-  ROCmFPX weight types use the RDNA3 matmul tiles). RDNA2 has not been checked
-  again.
+  `gfx1153` Radeon 820M, `gfx1151` Ryzen AI Max, `gfx1200` RX 9060 XT,
+  `gfx1201` RX 9070 (XT) and AI PRO R9700. Checked to build: gfx1100, gfx1151,
+  gfx1153, gfx1200 and gfx1201 (on RDNA4 the ROCmFPX weight types use the RDNA3
+  matmul tiles). RDNA2 has not been checked again.
 - **Every RDNA card** (RX 6000, 7000, 9000 and the Radeon iGPUs): attention
   that reads a q4_0 KV cache directly, six or seven query heads per attention
   block, and two weight rows per GPU block in decode for the K-quants and the
@@ -240,14 +240,26 @@ switch in [Environment variables](docs/FLAGS.md#environment-variables).
   with 4 / 8 / 16 parallel sequences: +14% / +73% / +16%.
 - **RDNA3 and RDNA3.5:** the WMMA GEMM for prompts. Its configurations are
   tuned for gfx1100 and gfx1151; gfx1101 and gfx1102 build with the gfx1100
-  ones, gfx1103, gfx1150 and gfx1152 with the gfx1151 ones.
+  ones, gfx1103, gfx1150, gfx1152 and gfx1153 with the gfx1151 ones.
 - **RDNA3.0 only (RX 7000 series):** the int8 matmul in place of the
   dequantising WMMA kernel for quantized weights and MoE experts, and two rows
-  per block for the 4- and 5-bit block types. RDNA3.5 keeps the kernel tuned
-  there; RDNA4 never uses it.
+  per block for the 4- and 5-bit block types. RDNA4 never uses that kernel.
+- **RDNA3.5 (Ryzen AI 300 and Ryzen AI Max):** prompts leave that kernel for the
+  weight types it has no fast decode for: Q2_K to Q5_K, IQ2, IQ3, IQ4_XS, NVFP4,
+  Q4_0 and Q4_1, and for MoE experts Q3_K, Q5_K, IQ2, IQ3, IQ4_XS and NVFP4. NVFP4
+  also gets our matrix-core kernel for up to 511 tokens at once. We have no
+  RDNA3.5 chip: on the RX 7900 XT the K-quant, IQ and NVFP4 products run 1.4 to
+  4.4 times as fast this way. IQ4_NL, Q6_K, Q5_1 and ROCmI4 keep the kernel, which
+  was tuned on a Ryzen AI Max.
 - **RDNA3.0 and RDNA4:** the residual add inside the matmul kernel in verify
   batches. RDNA3.5 keeps the separate add, as its unrolled Q8_0 kernel has no
   fused form, and decodes K-quants in floats (AMD's kernel).
+- **RDNA4, opt-in (`ROCMFPX_RDNA4_KERNELS=1`): our matrix-core kernels.**
+  Qwen4's sparse attention and its indexer, NVFP4 weights and experts, and
+  DeltaNet prompts, which are on by default on RDNA3 and RDNA3.5. RDNA4's
+  matrix instruction lays out its operands differently, so each kernel has an
+  RDNA4 version. They pass the operator tests on the RX 7900 XT with that
+  instruction emulated, but have not run on an RDNA4 card.
 - **RDNA4, opt-in FP8 prompts (`ROCMFPX_FP8_GEMM=1`).** RDNA4's FP8 matrix
   cores run at twice its FP16 rate. The FP8 GEMM (after the design AMD
   describes for its RDNA4 FP8 GEMM) rounds weights and activations to E4M3 with

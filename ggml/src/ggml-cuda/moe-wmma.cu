@@ -1,4 +1,4 @@
-// ROCmFPX [TAG_MOE_WMMA] routed experts at prompt batch sizes on RDNA3 / RDNA3.5 as an f16 WMMA grouped GEMM.
+// ROCmFPX [TAG_MOE_WMMA] routed experts at prompt batch sizes on RDNA3 / RDNA3.5 (RDNA4 with its switch, wmma-f16.cuh) as an f16 WMMA grouped GEMM.
 // Learned from vulkan_tf's Inkling MoE path (2026-12-02): MMQ's int8 tiles rescale every 16/32-value block in f32
 // and stay near 20 TFLOPS on a 7900 XT, while an f16 GEMM accumulates in f32 over the whole K. Here the activations
 // are gathered per expert as f16 once, each token tile decodes its 4-bit weights to f16 in LDS (exact: an e2m1 value
@@ -6,18 +6,16 @@
 // few tokens (~32 at a 512 batch with 128 experts, top 8), so a weight tile is decoded about once per product.
 #include "moe-wmma.cuh"
 #include "mmid.cuh"
+#include "wmma-f16.cuh"
 
 static constexpr int MW_BK = 64; // K per tile: one NVFP4 block
 
 #if defined(GGML_USE_HIP)
 typedef _Float16 mw_half2  __attribute__((ext_vector_type(2)));
-typedef _Float16 mw_half8  __attribute__((ext_vector_type(8)));
 // native vectors for everything kept in registers: HIP's uint4 is a struct around a union, which SROA cannot split,
 // so an array of them stayed in scratch
 typedef uint32_t mw_u32x2  __attribute__((ext_vector_type(2)));
 typedef uint32_t mw_u32x4  __attribute__((ext_vector_type(4)));
-typedef _Float16 mw_half16 __attribute__((ext_vector_type(16)));
-typedef float    mw_float8 __attribute__((ext_vector_type(8)));
 
 // Four e2m1 codes (low nibbles of the four bytes of n) times a sub-block scale, as two f16 pairs. The e2m1
 // magnitudes times 256 are f16 values with a zero low byte, so one byte permute looks them up; the ue4m3 scale's bits
@@ -31,12 +29,6 @@ static __device__ __forceinline__ mw_u32x2 mw_fp4x4_to_f16(const uint32_t n, con
         __builtin_bit_cast(uint32_t, __builtin_bit_cast(mw_half2, __builtin_amdgcn_perm(0u, hb, 0x030C020Cu)) * s)};
 }
 
-// One 16x16 WMMA operand fragment from LDS: lane l holds row l%16, K 0..15 of the fragment.
-static __device__ __forceinline__ mw_half16 mw_frag(const _Float16 * p) {
-    const mw_half8 lo = *(const mw_half8 *) (p + 0);
-    const mw_half8 hi = *(const mw_half8 *) (p + 8);
-    return __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-}
 #endif // defined(GGML_USE_HIP)
 
 // The compact activations: row r of the expert-sorted order is src1's flattened row ids_src1[r], as f16. A row whose
@@ -150,7 +142,7 @@ static __global__ void __launch_bounds__((BM/(16*WTM))*(BN/(16*WTN))*32) mul_mat
         const float * __restrict__ x_scale, const int2 * __restrict__ tiles, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, float * __restrict__ dst, const int K, const int64_t sx1,
         const int64_t sx2, const int64_t sd) {
-#if defined(GGML_USE_HIP) && defined(RDNA3)
+#if defined(WF16_AVAILABLE)
     constexpr int LDS     = MW_BK + 8; // halves per LDS row: 144 B, the 16 rows of a b128 read hit distinct banks
     constexpr int WARPS_M = BM/(16*WTM);
     constexpr int WARPS_N = BN/(16*WTN);
@@ -205,7 +197,7 @@ static __global__ void __launch_bounds__((BM/(16*WTM))*(BN/(16*WTN))*32) mul_mat
         r1[q] = bq[2 + 2*sb];                                                          \
     }
 
-    mw_float8 acc[WTM][WTN] = {};
+    wf16_sums acc[WTM][WTN] = {};
     const int nkt = K / MW_BK;
     MW_LOAD(0)
     for (int kt = 0; kt < nkt; ++kt) {
@@ -232,20 +224,20 @@ static __global__ void __launch_bounds__((BM/(16*WTM))*(BN/(16*WTN))*32) mul_mat
         MW_LOAD(kn)
 #pragma unroll
         for (int kk = 0; kk < MW_BK; kk += 16) {
-            mw_half16 a[WTM], b[WTN];
+            wf16_frag a[WTM], b[WTN];
 #pragma unroll
             for (int i = 0; i < WTM; ++i) {
-                a[i] = mw_frag(As + (wm*16*WTM + 16*i + (lane & 15))*LDS + kk);
+                a[i] = wf16_load(As + (wm*16*WTM + 16*i + (lane & 15))*LDS + kk, lane >> 4);
             }
 #pragma unroll
             for (int j = 0; j < WTN; ++j) {
-                b[j] = mw_frag(Bs + (wn*16*WTN + 16*j + (lane & 15))*LDS + kk);
+                b[j] = wf16_load(Bs + (wn*16*WTN + 16*j + (lane & 15))*LDS + kk, lane >> 4);
             }
 #pragma unroll
             for (int i = 0; i < WTM; ++i) {
 #pragma unroll
                 for (int j = 0; j < WTN; ++j) {
-                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], b[j], acc[i][j]);
+                    acc[i][j] = wf16_mma(a[i], b[j], acc[i][j]);
                 }
             }
         }
@@ -255,12 +247,12 @@ static __global__ void __launch_bounds__((BM/(16*WTM))*(BN/(16*WTN))*32) mul_mat
 
     // the expert's own scale when the graph's MUL by it is fused in (row_scale is a power of two: the product is exact)
     const float es = x_scale ? x_scale[expert] : 1.0f;
-    // C layout: element v of lane l is row 2v + l/16, column l%16 of the 16x16 tile
+    // C layout: element v of lane l is row wf16_row(l/16, v), column l%16 of the 16x16 tile
 #pragma unroll
     for (int i = 0; i < WTM; ++i) {
 #pragma unroll
         for (int v = 0; v < 8; ++v) {
-            const int m = wm*16*WTM + 16*i + 2*v + (lane >> 4);
+            const int m = wm*16*WTM + 16*i + wf16_row(lane >> 4, v);
             if (m < nrows) {
                 const float rs = row_scale[row0 + m]*es;
                 float * d = dst + (int64_t) ids_dst[row0 + m]*sd + col0 + wn*16*WTN + (lane & 15);
@@ -274,7 +266,7 @@ static __global__ void __launch_bounds__((BM/(16*WTM))*(BN/(16*WTN))*32) mul_mat
 #else
     GGML_UNUSED_VARS(x, y, row_scale, x_scale, tiles, ids_dst, expert_bounds, dst, K, sx1, sx2, sd);
     NO_DEVICE_CODE;
-#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+#endif // defined(WF16_AVAILABLE)
 }
 
 // below this many tokens per call MMQ stays (measured on gfx1100 with test-backend-ops, see the perf cases)
@@ -282,7 +274,7 @@ static constexpr int64_t MW_MIN_TOKENS = 256;
 
 bool ggml_cuda_moe_wmma_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
 #if defined(GGML_USE_HIP)
-    if (!GGML_CUDA_CC_IS_RDNA3(cc)) {
+    if (!wf16_supported(cc)) {
         return false;
     }
     if (src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {

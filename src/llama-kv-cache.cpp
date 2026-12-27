@@ -86,7 +86,7 @@ static uint32_t kv_paging_slots(
         auto   caps = (caps_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_qsa_caps");
         if (!caps || !ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_mapped_alloc") ||
                 !(caps(model.dev_layer(il), hparams.n_embd_head_k(il), hparams.n_head(il)/hparams.n_head_kv(il), type_k, type_v) & 1)) {
-            why = "the GPU has no kernels for it (RDNA3 has, with f16, q8_0 or q4_0 K and V of one type)";
+            why = "the GPU has no kernels for it (RDNA3 has, and RDNA4 with ROCMFPX_RDNA4_KERNELS=1, for f16, q8_0 or q4_0 K and V of one type)";
         } else if (hparams.n_embd_k_gqa(il) != hparams.n_embd_k_gqa(il0) || hparams.n_embd_v_gqa(il) != hparams.n_embd_v_gqa(il0)) {
             why = "the layers differ in size";
         }

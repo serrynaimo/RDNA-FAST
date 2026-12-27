@@ -2570,7 +2570,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
-        // ROCmFPX [TAG_MOE_WMMA] prompt-sized expert products on RDNA3 / RDNA3.5 as an f16 WMMA grouped GEMM
+        // ROCmFPX [TAG_MOE_WMMA] prompt-sized expert products of NVFP4 weights as an f16 WMMA grouped GEMM
         if (ggml_cuda_moe_wmma_supported(src0, src1, ids, dst, cc)) {
             ggml_cuda_mul_mat_id_moe_wmma(ctx, src0, src1, ids, dst);
             return;
@@ -5714,7 +5714,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-// ROCmFPX: whether dev runs sparse flash attention without a mask (the qsa prompt kernel, any gfx11: RDNA3 and RDNA3.5).
+// ROCmFPX: whether dev runs sparse flash attention without a mask (the qsa prompt kernel: RDNA3, RDNA3.5, RDNA4 with its switch).
 // A model that drops the mask for its selected cells needs it; without it, the attention keeps the mask. Which shapes
 // and cache types the kernels take is ggml_backend_dev_qsa_caps.
 static bool ggml_backend_cuda_dev_sparse_attn_maskless(ggml_backend_dev_t dev) {

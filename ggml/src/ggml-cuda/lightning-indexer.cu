@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "lightning-indexer.cuh"
 #include "mma.cuh"
+#include "wmma-f16.cuh"
 #include "fattn-common.cuh"
 #include "convert.cuh"
 
@@ -813,11 +814,9 @@ template <typename K>
 __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
         const char * q, const char * k, const char * w, const char * mask,
         char * dst, indexer_layout s) {
-#if defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)
-    using namespace ggml_cuda_mma;
-    using AB=tile<16,8,half2,DATA_LAYOUT_I_MAJOR_MIRRORED>;
-    using C=tile<16,16,float,DATA_LAYOUT_J_MAJOR>;
-    const int warp=threadIdx.y,lane=threadIdx.x,tid=warp*32+lane;
+#if defined(WF16_AVAILABLE)
+    constexpr int NP=WF16_NK/2;   // half2 of a lane per operand
+    const int warp=threadIdx.y,lane=threadIdx.x,tid=warp*32+lane,r=lane%16,h=lane/16,p0=wf16_k0(h)/2;
     const int qfirst=int(blockIdx.y)*16,kfirst=int(blockIdx.x)*64,stream=blockIdx.z;
     __shared__ __align__(16) half2 query_tile[16][260];
 #pragma unroll 1
@@ -832,45 +831,45 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
         query_tile[row][col/2]=__float22half2_rn(make_float2(value.x,value.y));
         query_tile[row][col/2+1]=__float22half2_rn(make_float2(value.z,value.w));
     }
-    AB keys[8];
+    half2 keys[8][NP];
 #pragma unroll
     for(int part=0;part<8;++part) {
 #pragma unroll
-        for(int l=0;l<AB::ne;++l) {
-            const int key=kfirst+warp*16+AB::get_i(l),d=part*16+2*AB::get_j(l);
+        for(int l=0;l<NP;++l) {
+            const int key=kfirst+warp*16+r,d=part*16+2*(p0+l);
             float2 value=make_float2(0,0);
             if(key<s.nk) {
                 const K * src=(const K *)(k+size_t(stream)*s.k3+size_t(key)*s.k2);
                 value=make_float2(float(src[d]),float(src[d+1]));
             }
-            keys[part].x[l]=__float22half2_rn(value);
+            keys[part][l]=__float22half2_rn(value);
         }
     }
     __syncthreads();
-    C acc[4];
+    wf16_sums acc[4];
 #pragma unroll
     for(int head=0;head<4;++head) {
 #pragma unroll
-        for(int l=0;l<C::ne;++l) acc[head].x[l]=0.0f;
+        for(int l=0;l<8;++l) acc[head][l]=0.0f;
     }
 #pragma unroll
     for(int part=0;part<8;++part) {
 #pragma unroll
         for(int head=0;head<4;++head) {
-            AB query;
+            half2 query[NP];
 #pragma unroll
-            for(int l=0;l<AB::ne;++l) query.x[l]=query_tile[AB::get_i(l)][head*64+part*8+AB::get_j(l)];
-            mma(acc[head],query,keys[part]);
+            for(int l=0;l<NP;++l) query[l]=query_tile[r][head*64+part*8+p0+l];
+            acc[head]=wf16_mma(__builtin_bit_cast(wf16_frag,query),__builtin_bit_cast(wf16_frag,keys[part]),acc[head]);
         }
     }
 #pragma unroll
-    for(int l=0;l<C::ne;++l) {
-        const int token=qfirst+C::get_i(l),key=kfirst+warp*16+C::get_j(l);
+    for(int l=0;l<8;++l) {
+        const int token=qfirst+wf16_row(h,l),key=kfirst+warp*16+r;
         if(token<s.nq && key<s.nk) {
             const float * wr=(const float *)(w+size_t(stream)*s.w3+size_t(token)*s.w1);
             float value=0.0f;
 #pragma unroll
-            for(int head=0;head<4;++head) value+=fmaxf(acc[head].x[l],0.0f)*wr[head];
+            for(int head=0;head<4;++head) value+=fmaxf(acc[head][l],0.0f)*wr[head];
             const half * mr=(const half *)(mask+size_t(stream%s.nm)*s.m3+size_t(token)*s.m1);
             float * out=(float *)(dst+size_t(stream)*s.d3+size_t(token)*s.d1);
             out[key]=value+float(mr[key]);
@@ -883,9 +882,8 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
 
 static bool supports_indexer4(int device, const ggml_tensor * dst) {
     const auto * q=dst->src[0], * k=dst->src[1], * w=dst->src[2], * m=dst->src[3];
-    // [TAG_QSA_RDNA3] the kernel is gfx11 wave32 WMMA (compiled for every __GFX11__ target), so RDNA3.0 (RX 7900) takes it
-    // too, not only RDNA3.5; 16.6 KB of LDS fits either
-    if (!q || !k || !w || !m || !GGML_CUDA_CC_IS_RDNA3(ggml_cuda_info().devices[device].cc)) { return false; }
+    // [TAG_QSA_RDNA3] the f16 WMMA of wmma-f16.cuh: RDNA3, RDNA3.5, and RDNA4 with its switch; 16.6 KB of LDS fits all
+    if (!q || !k || !w || !m || !wf16_supported(ggml_cuda_info().devices[device].cc)) { return false; }
     if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) ||
             w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 ||
             q->ne[0] != 128 || q->ne[1] != 4 || k->ne[0] != 128 || k->ne[1] != 1 ||

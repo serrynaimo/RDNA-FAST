@@ -71,6 +71,8 @@ Planned VRAM: about 25 GB without the projector.
 - **Why f16.** Inkling has to rotate a quantized cache before every store and back after every read. An f16 cache skips
   that.
 - **The drafter is for one request at a time.** If two agents work side by side, keep the `ngram-map-k4v` line.
+- **Worth a try: our kernel for NVFP4 experts.** `set ROCMFPX_RDNA4_KERNELS=1` (releases after v1.2.14) runs them on
+  RDNA4's matrix cores instead of 8-bit integers. It has never run on an RDNA4 card.
 
 ## What we learned
 

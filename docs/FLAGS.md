@@ -129,6 +129,7 @@ misbehaves:
 
 | variable | what it does | where it helps |
 |---|---|---|
+| `ROCMFPX_RDNA4_KERNELS=1` | our RDNA3 matrix-core kernels on RDNA4: Qwen4's sparse attention and its indexer, NVFP4 weights and experts, DeltaNet prompts | RDNA4, releases after v1.2.14, not yet run on one. On the RX 7900 XT they pass the operator tests with the RDNA4 instruction emulated. See [Other cards](../README.md#other-cards) |
 | `ROCMFPX_FP8_GEMM=1` | prompt batches through an FP8 GEMM: FP8 WMMA on RDNA4, an f16 stand-in on RDNA3 that is only there to check it. `ROCMFPX_FP8_GEMM_TILE=1` picks 4-wave tiles instead of 8; `ROCMFPX_FP8_GEMM_CHECK=N` (RDNA3) compares the first N products with an emulation in the log | RDNA4, not yet run on one. With every token through FP8, mean KL divergence rises by about 0.005. See [Other cards](../README.md#other-cards) |
 | `GGML_HIP_MMVQ_FUSE_VERIFY_GLU=1` | also runs gate, up and GLU as one kernel in verify batches of 2 to 8 tokens | not measured on RDNA4; on the RX 7900 XT the same text in 2.2 times the time |
 | `GGML_CUDA_DQ_MMV`, `GGML_CUDA_DQ_Q6K` (`GGML_CUDA_DQ_ROWS`: 1, 2, 4 or 8 rows per block) | one-token decode of Q4_K and Q5_K (with `DQ_Q6K` also Q6_K) in floats instead of quantizing the activation | K-quant models on RDNA3.5, where it is on by default; `=1` on the RX 7900 XT is 6-24% slower per kernel |

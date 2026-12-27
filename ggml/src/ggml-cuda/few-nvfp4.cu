@@ -1,4 +1,4 @@
-// ROCmFPX [TAG_FEW_NVFP4] NVFP4 weights (E2M1 codes, a UE4M3 scale per 16 values) times a few columns of activations on RDNA3.
+// ROCmFPX [TAG_FEW_NVFP4] NVFP4 weights (E2M1 codes, a UE4M3 scale per 16 values) times columns of activations as f16 WMMA.
 //
 // The few-row MMQ of the other 4-bit types quantizes the activations to int8 and scales the int32 WMMA results per 32 values.
 // NVFP4 has a scale per 16 values, so that takes a conversion and a multiply-add per 16 values and result. Here the weights are
@@ -9,6 +9,10 @@
 // computes its own results (lane l: the columns 2v + l/16 of row l%16) from its own copy, so the two halves may take the 16
 // value groups of a block in a different order. That halves the decoding: half h decodes the groups 2h and 2h + 1 of a block
 // of 64 values, swaps them with the other half (v_permlanex16) and multiplies its own group first, then the other one.
+//
+// On RDNA4 (WF16_GFX12, see wmma-f16.cuh; only with its switch) a lane holds 8 values of K, the half h another 8 than the other
+// half, and which ones is free as long as A and B agree. So half h decodes the groups 2h and 2h + 1 as well and takes them in two
+// steps of 8 values each: as many WMMAs and codes per lane as on RDNA3, and nothing to swap.
 //
 // Up to 16 columns the weights come from VRAM as fast as they are used: the big matrices load the codes of a warp's next block
 // before the work on the current one (ahead), and the activations of the other half come from the other half too instead of a
@@ -22,6 +26,7 @@
 // 256 225 / 207, 512 491 / 380, 1024 869 / 742 (the file layout with the WMMA GEMM from 512 columns on).
 
 #include "few-nvfp4.cuh"
+#include "wmma-f16.cuh"
 
 #include <algorithm>
 #include <cstring>
@@ -33,7 +38,6 @@ typedef uint32_t fn_u32x4  __attribute__((ext_vector_type(4)));
 typedef _Float16 fn_half2  __attribute__((ext_vector_type(2)));
 typedef _Float16 fn_half16 __attribute__((ext_vector_type(16)));
 typedef uint32_t fn_u32x8  __attribute__((ext_vector_type(8)));
-typedef float    fn_float8 __attribute__((ext_vector_type(8)));
 #endif // defined(GGML_USE_HIP)
 
 static constexpr int FN_NCOLS  = 16; // src1 columns and
@@ -72,7 +76,7 @@ static __global__ void few_nvfp4_convert_src1(const float * __restrict__ x, half
     d[3] = make_half2(b.z, b.w);
 }
 
-#if defined(GGML_USE_HIP) && defined(RDNA3)
+#if defined(WF16_AVAILABLE)
 // Four codes as two pairs of f16: idx holds their magnitudes (3 bits) and sign their sign bits (bit 7) in the 4 bytes.
 // The E2M1 magnitudes times 256 are f16 values with a zero low byte, one byte permute looks up their high bytes. The bits of
 // the UE4M3 scale in the exponent and mantissa of an f16 are scale/256 (s holds it twice). Factors and product are exact in f16.
@@ -113,12 +117,7 @@ struct fn_tile {
     }
 };
 
-static __device__ __forceinline__ fn_half16 fn_load_y(const fn_u32x4 * y) {
-    const fn_u32x4 lo = y[0];
-    const fn_u32x4 hi = y[1];
-    return __builtin_bit_cast(fn_half16, __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7));
-}
-#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+#endif // defined(WF16_AVAILABLE)
 
 // A CUDA block has nmt tiles of 16 rows and ncg groups of 16 columns. half: at most 8 columns. ahead: see above.
 // blockIdx: the row tiles, the column groups from col0 on, the channel
@@ -128,7 +127,7 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
         const int nblocks, const int nrows_x, const int ncols, const int col0, const int64_t stride_row_x, const int64_t stride_col_dst,
         const int nchannels, const int channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_dst) {
-#if defined(GGML_USE_HIP) && defined(RDNA3)
+#if defined(WF16_AVAILABLE)
     static_assert(!half || ncg == 1, "half: a part of one column group");
     extern __shared__ float buf_sum_few_nvfp4[];
 
@@ -162,7 +161,7 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
         }
     }
 
-    fn_float8 acc[nmt][ncg] = {};
+    wf16_sums acc[nmt][ncg] = {};
 
     // the scales and codes of the groups 2h and 2h + 1 of a block
     struct fn_codes {
@@ -187,9 +186,33 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
             }
         }
     };
-    const auto load_own   = [&](const fn_u32x4 * yb, const int g, const int c) { return fn_load_y(yb + (2*h + g)*yg + c*(2*FN_NCOLS)); };
-    const auto load_other = [&](const fn_u32x4 * yb, const int g, const int c, const fn_half16 & own) {
-        return ahead ? __builtin_bit_cast(fn_half16, fn_swap_halves(__builtin_bit_cast(fn_u32x8, own))) : fn_load_y(yb + (2*(1 - h) + g)*yg + c*(2*FN_NCOLS));
+#if defined(WF16_GFX12)
+    const auto vec_dot = [&](const int kb, const fn_codes & x) {
+        const fn_u32x4 * yb = y + int64_t(kb)*(FN_NGROUP*yg);
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            fn_u32x8 b[nmt];
+#pragma unroll
+            for (int t = 0; t < nmt; ++t) {
+                b[t] = fn_decode16(x.q[t][2*g + 0], x.q[t][2*g + 1], (x.d[t] >> (8*g)) & 0x7Fu);
+            }
+#pragma unroll
+            for (int c = 0; c < ncg; ++c) {
+                const fn_u32x4 * ya = yb + (2*h + g)*yg + c*(2*FN_NCOLS);
+                const fn_u32x4   a0 = ya[0];
+                const fn_u32x4   a1 = ya[1];
+#pragma unroll
+                for (int t = 0; t < nmt; ++t) {
+                    acc[t][c] = wf16_mma(a0, __builtin_shufflevector(b[t], b[t], 0, 1, 2, 3), acc[t][c]);
+                    acc[t][c] = wf16_mma(a1, __builtin_shufflevector(b[t], b[t], 4, 5, 6, 7), acc[t][c]);
+                }
+            }
+        }
+    };
+#else
+    const auto load_own   = [&](const fn_u32x4 * yb, const int g, const int c) { return wf16_load(yb + (2*h + g)*yg + c*(2*FN_NCOLS), h); };
+    const auto load_other = [&](const fn_u32x4 * yb, const int g, const int c, const wf16_frag & own) {
+        return ahead ? __builtin_bit_cast(wf16_frag, fn_swap_halves(__builtin_bit_cast(fn_u32x8, own))) : wf16_load(yb + (2*(1 - h) + g)*yg + c*(2*FN_NCOLS), h);
     };
     const auto vec_dot = [&](const int kb, const fn_codes & x) {
         const fn_u32x4 * yb = y + int64_t(kb)*(FN_NGROUP*yg);
@@ -204,16 +227,17 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
             }
 #pragma unroll
             for (int c = 0; c < ncg; ++c) {
-                const fn_half16 a_own   = load_own(yb, g, c);
-                const fn_half16 a_other = load_other(yb, g, c, a_own);
+                const wf16_frag a_own   = load_own(yb, g, c);
+                const wf16_frag a_other = load_other(yb, g, c, a_own);
 #pragma unroll
                 for (int t = 0; t < nmt; ++t) {
-                    acc[t][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_own,   __builtin_bit_cast(fn_half16, b_own[t]),   acc[t][c]);
-                    acc[t][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_other, __builtin_bit_cast(fn_half16, b_other[t]), acc[t][c]);
+                    acc[t][c] = wf16_mma(a_own,   __builtin_bit_cast(wf16_frag, b_own[t]),   acc[t][c]);
+                    acc[t][c] = wf16_mma(a_other, __builtin_bit_cast(wf16_frag, b_other[t]), acc[t][c]);
                 }
             }
         }
     };
+#endif // defined(WF16_GFX12)
 
     if constexpr (!ahead) {
         for (int kb = threadIdx.y; kb < nblocks; kb += FN_NWARPS) {
@@ -233,23 +257,29 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
         }
     }
 
-    // reduce the sums over the warps
+    // reduce the sums over the warps. half: the columns 0-7 are 4 sums of each lane, on RDNA4 all 8 of the lanes 0-15
+#if defined(WF16_GFX12)
+    constexpr int nv = 8;
+    constexpr int nl = half ? 16 : WARP_SIZE;
+#else
     constexpr int nv = half ? 4 : 8;
+    constexpr int nl = WARP_SIZE;
+#endif // defined(WF16_GFX12)
     float * buf_sum = buf_sum_few_nvfp4;
-    if (threadIdx.y > 0) {
+    if (threadIdx.y > 0 && (nl == WARP_SIZE || lane < nl)) {
 #pragma unroll
         for (int t = 0; t < nmt; ++t) {
 #pragma unroll
             for (int c = 0; c < ncg; ++c) {
 #pragma unroll
                 for (int v = 0; v < nv; ++v) {
-                    buf_sum[((((threadIdx.y - 1)*nmt + t)*ncg + c)*nv + v)*WARP_SIZE + lane] = acc[t][c][v];
+                    buf_sum[((((threadIdx.y - 1)*nmt + t)*ncg + c)*nv + v)*nl + lane] = acc[t][c][v];
                 }
             }
         }
     }
     __syncthreads();
-    if (threadIdx.y > 0) {
+    if (threadIdx.y > 0 || (nl < WARP_SIZE && lane >= nl)) {
         return;
     }
     const float scale = x_scale ? *x_scale : 1.0f;
@@ -263,9 +293,9 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
                 float sum = acc[t][c][v];
 #pragma unroll
                 for (int w = 0; w < FN_NWARPS - 1; ++w) {
-                    sum += buf_sum[(((w*nmt + t)*ncg + c)*nv + v)*WARP_SIZE + lane];
+                    sum += buf_sum[(((w*nmt + t)*ncg + c)*nv + v)*nl + lane];
                 }
-                const int j = c*FN_NCOLS + 2*v + h;
+                const int j = c*FN_NCOLS + wf16_row(h, v);
                 if (i < nrows_x && colb + j < ncols) {
                     dst[int64_t(j)*stride_col_dst + i] = scale*sum;
                 }
@@ -276,7 +306,7 @@ static __global__ void mul_mat_few_nvfp4(const char * x, const half2 * y_ptr, co
     GGML_UNUSED_VARS(x, y_ptr, x_scale, dst, nblocks, nrows_x, ncols, col0, stride_row_x, stride_col_dst, nchannels, channel_ratio,
         stride_channel_x, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_dst);
     NO_DEVICE_CODE;
-#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+#endif // defined(WF16_AVAILABLE)
 }
 
 // Tiled weights times 1 or 2 columns: the f16 weights times the f32 activations, nothing to convert before. A block has 16 rows, a
@@ -285,7 +315,7 @@ template <int ncols>
 __launch_bounds__(FN_NWARPS*WARP_SIZE, 1)
 static __global__ void mul_mat_vec_nvfp4_tiled(const char * x, const float * y, const float * x_scale, float * dst,
         const int nblocks, const int nrows_x, const int64_t stride_row_x, const int64_t stride_col_y, const int64_t stride_col_dst) {
-#if defined(GGML_USE_HIP) && defined(RDNA3)
+#if defined(WF16_AVAILABLE)
     extern __shared__ float buf_sum_few_nvfp4[];
 
     const int lane = threadIdx.x;
@@ -342,7 +372,7 @@ static __global__ void mul_mat_vec_nvfp4_tiled(const char * x, const float * y, 
 #else
     GGML_UNUSED_VARS(x, y, x_scale, dst, nblocks, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
     NO_DEVICE_CODE;
-#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+#endif // defined(WF16_AVAILABLE)
 }
 
 // Tiled weights times 256 columns per block: its 4 warps work on the same 4 tiles of 16 rows and all of K, with 64 columns each.
@@ -355,7 +385,7 @@ static constexpr int FN_SHARED_BUF = FN_SHARED_NMT*QK_NVFP4*FN_NROWS*sizeof(half
 __launch_bounds__(FN_NWARPS*WARP_SIZE, 1)
 static __global__ void mul_mat_shared_nvfp4_tiled(const char * x, const half2 * y_ptr, const float * x_scale, float * dst,
         const int nblocks, const int nrows_x, const int ncols, const int64_t stride_row_x, const int64_t stride_col_dst) {
-#if defined(GGML_USE_HIP) && defined(RDNA3)
+#if defined(WF16_AVAILABLE)
     extern __shared__ __align__(16) fn_u32x4 buf_x_few_nvfp4[];
     constexpr int nmt = FN_SHARED_NMT;
     constexpr int ncg = FN_SHARED_NCG;
@@ -390,7 +420,7 @@ static __global__ void mul_mat_shared_nvfp4_tiled(const char * x, const half2 * 
         }
     };
 
-    fn_float8 acc[nmt][ncg] = {};
+    wf16_sums acc[nmt][ncg] = {};
     decode(0, load_x(0));
     fn_codes next = load_x(min(1, nblocks - 1));
     __syncthreads();
@@ -405,17 +435,17 @@ static __global__ void mul_mat_shared_nvfp4_tiled(const char * x, const half2 * 
         const fn_u32x4 * yb = y + int64_t(kb)*(FN_NGROUP*yg);
 #pragma unroll
         for (int g = 0; g < FN_NGROUP; ++g) {
-            fn_half16 b[nmt];
+            wf16_frag b[nmt];
 #pragma unroll
             for (int t = 0; t < nmt; ++t) {
-                b[t] = fn_load_y(buf(kb, t, g));
+                b[t] = wf16_load(buf(kb, t, g), h);
             }
 #pragma unroll
             for (int j = 0; j < ncg; ++j) {
-                const fn_half16 a = fn_load_y(yb + g*yg + j*(2*FN_NCOLS));
+                const wf16_frag a = wf16_load(yb + g*yg + j*(2*FN_NCOLS), h);
 #pragma unroll
                 for (int t = 0; t < nmt; ++t) {
-                    acc[t][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b[t], acc[t][j]);
+                    acc[t][j] = wf16_mma(a, b[t], acc[t][j]);
                 }
             }
         }
@@ -430,7 +460,7 @@ static __global__ void mul_mat_shared_nvfp4_tiled(const char * x, const half2 * 
         for (int j = 0; j < ncg; ++j) {
 #pragma unroll
             for (int v = 0; v < 8; ++v) {
-                const int col = colb + j*FN_NCOLS + 2*v + h;
+                const int col = colb + j*FN_NCOLS + wf16_row(h, v);
                 if (i < nrows_x && col < ncols) {
                     dst[int64_t(col)*stride_col_dst + i] = scale*acc[t][j][v];
                 }
@@ -440,7 +470,7 @@ static __global__ void mul_mat_shared_nvfp4_tiled(const char * x, const half2 * 
 #else
     GGML_UNUSED_VARS(x, y_ptr, x_scale, dst, nblocks, nrows_x, ncols, stride_row_x, stride_col_dst);
     NO_DEVICE_CODE;
-#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+#endif // defined(WF16_AVAILABLE)
 }
 
 bool ggml_cuda_few_nvfp4_supported(const ggml_tensor * src0, const ggml_tensor * src1, const int cc) {
@@ -448,9 +478,10 @@ bool ggml_cuda_few_nvfp4_supported(const ggml_tensor * src0, const ggml_tensor *
     static const bool off = getenv("ROCMFPX_FEW_NVFP4") && atoi(getenv("ROCMFPX_FEW_NVFP4")) == 0;
     // Whole passes of Muse Glimmer 1.5 30B on an RX 7900 XT, 2026-12-24, NVFP4 / Q4_K in ms: 8 columns 30.8 / 31.5, 16 31.9 / 34.8,
     // 32 45.8 / 58.6, 64 66.4 / 92.2, 256 228 / 278. MMVQ is faster up to 3 columns, from 512 columns on the WMMA GEMM takes over
-    // ([TAG_WMMA_GEMM_NVFP4]). RDNA3.5 is not measured and keeps its own path from 17 columns on.
-    const int64_t max_cols = GGML_CUDA_CC_IS_RDNA3_0(cc) ? 511 : FN_NCOLS;
-    if (off || !GGML_CUDA_CC_IS_RDNA3(cc) || src0->type != GGML_TYPE_NVFP4 || src1->ne[1] < 4 || src1->ne[1] > max_cols) {
+    // ([TAG_WMMA_GEMM_NVFP4]). RDNA3.5 has the same matrix cores and int8 MMQ needs the same two steps per 16 values there, so it
+    // takes this path for the same numbers of columns since 2026-12-27, without a measurement. So does RDNA4 with its switch.
+    const int64_t max_cols = 511;
+    if (off || !wf16_supported(cc) || src0->type != GGML_TYPE_NVFP4 || src1->ne[1] < 4 || src1->ne[1] > max_cols) {
         return false;
     }
     return src0->ne[0] >= 2048 && src0->ne[0] % QK_NVFP4 == 0 && ggml_cuda_is_aligned(src0, 4) && ggml_cuda_is_aligned(src1, 16);
@@ -533,7 +564,7 @@ void ggml_cuda_mul_mat_few_nvfp4(ggml_backend_cuda_context & ctx, const ggml_ten
 bool ggml_cuda_nvfp4_tiles_supported(const int cc) {
 #if defined(GGML_USE_HIP)
     static const bool off = getenv("ROCMFPX_FEW_NVFP4") && atoi(getenv("ROCMFPX_FEW_NVFP4")) == 0;
-    return !off && GGML_CUDA_CC_IS_RDNA3_0(cc);
+    return !off && wf16_supported(cc);
 #else
     GGML_UNUSED(cc);
     return false;

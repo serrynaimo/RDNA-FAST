@@ -1,5 +1,6 @@
 #include "gated_delta_net.cuh"
 #include "common.cuh"
+#include "wmma-f16.cuh"
 
 #if defined(GGML_USE_HIP) && (defined(RDNA3) || defined(RDNA4))
 template <int mask>
@@ -534,7 +535,7 @@ gated_delta_net_tiled_cuda(const float * q,
 }
 
 #if defined(GGML_USE_HIP)
-// Chunked prefill for the scalar-gate delta rule, S_v == S_k == 128, one sequence, RDNA3 WMMA.
+// Chunked prefill for the scalar-gate delta rule, S_v == S_k == 128, one sequence, f16 WMMA (wmma-f16.cuh).
 // Per chunk of C tokens with cumulative log decay gc and a = exp(gc):
 //   A[t][j] = beta_t exp(gc_t - gc_j) k_t.k_j (j < t), T = (I + A)^-1
 //   W = T diag(beta a) K, U = T diag(beta) V, d = U - W S0
@@ -553,22 +554,10 @@ struct gdn_chunk_args {
     int64_t n_tokens;
 };
 
-typedef _Float16 gdn_v16h __attribute__((ext_vector_type(16)));
-typedef float    gdn_v8f  __attribute__((ext_vector_type(8)));
 
-static __device__ __forceinline__ gdn_v16h gdn_frag(const _Float16 * p) {
-    const uint4 a = *(const uint4 *) p, b = *(const uint4 *) (p + 8);
-    return __builtin_bit_cast(gdn_v16h, (uint4[2]){a, b});
-}
-
-// acc[r][c] += sum_k P[r][k] * Q[c][k]; lane L supplies row (L & 15) of each operand, result row 2e + (L >> 4), column L & 15
-static __device__ __forceinline__ void gdn_mma(gdn_v8f & acc, const gdn_v16h & a, const gdn_v16h & b) {
-#if defined(RDNA3)
-    acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc);
-#else
-    GGML_UNUSED(acc); GGML_UNUSED(a); GGML_UNUSED(b);
-    NO_DEVICE_CODE;
-#endif
+// acc[r][c] += sum_k P[r][k] * Q[c][k]; lane L supplies row (L & 15) of each operand, result row wf16_row(L >> 4, e), column L & 15
+static __device__ __forceinline__ void gdn_mma(wf16_sums & acc, const wf16_frag & a, const wf16_frag & b) {
+    acc = wf16_mma(a, b, acc);
 }
 
 static __device__ __forceinline__ void gdn_wave_lds_sync() {
@@ -597,18 +586,18 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
     _Float16 (*trl)[16][CH] = trs[1];
 
     const int h = blockIdx.x, col0 = blockIdx.y * NC, tid = threadIdx.x;
-    const int lane = tid % 32, wave = tid / 32, r16 = lane & 15, hi16 = lane >> 4;
+    const int lane = tid % 32, wave = tid / 32, r16 = lane & 15, hi16 = lane >> 4, kh0 = wf16_k0(hi16);
     // wave w holds state columns (w & 3) * 16 .. + 15 and rows (w >> 2) * 64 .. + 63
     const int ct = wave & 3, ih = wave >> 2;
     const int64_t hq = h % p.neqk1;
     constexpr int NI = D / 32;   // row tiles per wave
 
-    gdn_v8f acc[NI];
+    wf16_sums acc[NI];
 #pragma unroll
     for (int it = 0; it < NI; ++it) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int c = ct * 16 + 2 * e + hi16, i = (ih * NI + it) * 16 + r16;
+            const int c = ct * 16 + wf16_row(hi16, e), i = (ih * NI + it) * 16 + r16;
             acc[it][e] = s0[(int64_t) h * D * D + (int64_t) (col0 + c) * D + i];
         }
     }
@@ -678,13 +667,13 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
             float (*pp)[4][16][17] = (float (*)[4][16][17]) &trs[0][0][0][0];
             const float (*xr)[DP] = wave < 4 ? kf : qf;
             const int k0 = (wave & 3) * (D / 4);
-            gdn_v8f r = {};
+            wf16_sums r = {};
 #pragma unroll
             for (int kk = 0; kk < D / 4; kk += 16) {
-                gdn_v16h xh, xl, kh, kl;
+                wf16_frag xh, xl, kh, kl;
 #pragma unroll
-                for (int k = 0; k < 16; ++k) {
-                    const float x = xr[r16][k0 + kk + k], y = kf[r16][k0 + kk + k];
+                for (int k = 0; k < WF16_NK; ++k) {
+                    const float x = xr[r16][k0 + kk + kh0 + k], y = kf[r16][k0 + kk + kh0 + k];
                     xh[k] = (_Float16) x; xl[k] = (_Float16) (x - (float) xh[k]);
                     kh[k] = (_Float16) y; kl[k] = (_Float16) (y - (float) kh[k]);
                 }
@@ -694,7 +683,7 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
             }
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                pp[wave >> 2][wave & 3][2 * e + hi16][r16] = r[e];
+                pp[wave >> 2][wave & 3][wf16_row(hi16, e)][r16] = r[e];
             }
             for (int idx = tid; idx < C * D; idx += blockDim.x) {
                 qh[idx / D][idx % D] = (_Float16) qf[idx / D][idx % D];
@@ -730,37 +719,37 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
 
         // W = T diag(beta a) K (f16) and U = T diag(beta) V on WMMA (T, K, V split into f16 hi + lo), Kd^T (f16)
         {
-            gdn_v16h th, tl, kh, kl;
+            wf16_frag th, tl, kh, kl;
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const float x = ts[r16][j] * bas[j];
+            for (int j = 0; j < WF16_NK; ++j) {
+                const float x = ts[r16][kh0 + j] * bas[kh0 + j];
                 th[j] = (_Float16) x; tl[j] = (_Float16) (x - (float) th[j]);
-                const float y = kf[j][wave * 16 + r16];
+                const float y = kf[kh0 + j][wave * 16 + r16];
                 kh[j] = (_Float16) y; kl[j] = (_Float16) (y - (float) kh[j]);
             }
-            gdn_v8f r = {};
+            wf16_sums r = {};
             gdn_mma(r, th, kh);
             gdn_mma(r, th, kl);
             gdn_mma(r, tl, kh);
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                wh[2 * e + hi16][wave * 16 + r16] = (_Float16) r[e];
+                wh[wf16_row(hi16, e)][wave * 16 + r16] = (_Float16) r[e];
             }
             if (wave < NT) {
 #pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const float x = ts[r16][j] * bts[j];
+                for (int j = 0; j < WF16_NK; ++j) {
+                    const float x = ts[r16][kh0 + j] * bts[kh0 + j];
                     th[j] = (_Float16) x; tl[j] = (_Float16) (x - (float) th[j]);
-                    const float y = vq[j][wave * 16 + r16];
+                    const float y = vq[kh0 + j][wave * 16 + r16];
                     kh[j] = (_Float16) y; kl[j] = (_Float16) (y - (float) kh[j]);
                 }
-                gdn_v8f u = {};
+                wf16_sums u = {};
                 gdn_mma(u, th, kh);
                 gdn_mma(u, th, kl);
                 gdn_mma(u, tl, kh);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-                    uf[2 * e + hi16][wave * 16 + r16] = u[e];
+                    uf[wf16_row(hi16, e)][wave * 16 + r16] = u[e];
                 }
             }
         }
@@ -773,20 +762,20 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
         // d = U - W S0 and q S0: each wave multiplies its 64 state rows, the two halves are summed through LDS
         // (qf is free at this point). S^T tiles are transposed through a per-wave scratch.
         float (*part)[2][16][16] = (float (*)[2][16][16]) &qf[0][0];
-        gdn_v8f dw = {}, qs = {};
+        wf16_sums dw = {}, qs = {};
 #pragma unroll
         for (int it = 0; it < NI; ++it) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const float x = acc[it][e];
                 const _Float16 xh = (_Float16) x;
-                trh[wave][2 * e + hi16][r16] = xh;
-                trl[wave][2 * e + hi16][r16] = (_Float16) (x - (float) xh);
+                trh[wave][wf16_row(hi16, e)][r16] = xh;
+                trl[wave][wf16_row(hi16, e)][r16] = (_Float16) (x - (float) xh);
             }
             gdn_wave_lds_sync();
             const int k0 = (ih * NI + it) * 16;
-            const gdn_v16h sh = gdn_frag(&trh[wave][r16][0]), sl = gdn_frag(&trl[wave][r16][0]);
-            const gdn_v16h pw = gdn_frag(&wh[r16][k0]), pq = gdn_frag(&qh[r16][k0]);
+            const wf16_frag sh = wf16_load(&trh[wave][r16][0], hi16), sl = wf16_load(&trl[wave][r16][0], hi16);
+            const wf16_frag pw = wf16_load(&wh[r16][k0], hi16), pq = wf16_load(&qh[r16][k0], hi16);
             gdn_wave_lds_sync();
             gdn_mma(dw, pw, sh);
             gdn_mma(dw, pw, sl);
@@ -798,20 +787,20 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
         float ag[8];
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            ag[e] = expf(gcs[2 * e + hi16]);
+            ag[e] = expf(gcs[wf16_row(hi16, e)]);
         }
         if (ih == 1) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                part[ct][0][2 * e + hi16][r16] = dw[e];
-                part[ct][1][2 * e + hi16][r16] = qs[e];
+                part[ct][0][wf16_row(hi16, e)][r16] = dw[e];
+                part[ct][1][wf16_row(hi16, e)][r16] = qs[e];
             }
         }
         __syncthreads();
         if (ih == 0) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int t = 2 * e + hi16, c = ct * 16 + r16;
+                const int t = wf16_row(hi16, e), c = ct * 16 + r16;
                 qs[e] += part[ct][1][t][r16];
                 const float d = uf[t][c] - (dw[e] + part[ct][0][t][r16]);
                 const _Float16 dh = (_Float16) d;
@@ -820,20 +809,20 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
             }
             gdn_wave_lds_sync();
             // o = scale (a_t q S + M d) for this wave's 16 columns
-            gdn_v16h mh, ml;
+            wf16_frag mh, ml;
 #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const float x = ms[r16][j];
+            for (int j = 0; j < WF16_NK; ++j) {
+                const float x = ms[r16][kh0 + j];
                 mh[j] = (_Float16) x; ml[j] = (_Float16) (x - (float) mh[j]);
             }
-            const gdn_v16h dh = gdn_frag(&dth[ct * 16 + r16][0]), dl = gdn_frag(&dtl[ct * 16 + r16][0]);
-            gdn_v8f o = {};
+            const wf16_frag dh = wf16_load(&dth[ct * 16 + r16][0], hi16), dl = wf16_load(&dtl[ct * 16 + r16][0], hi16);
+            wf16_sums o = {};
             gdn_mma(o, mh, dh);
             gdn_mma(o, mh, dl);
             gdn_mma(o, ml, dh);
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int t = 2 * e + hi16, c = ct * 16 + r16;
+                const int t = wf16_row(hi16, e), c = ct * 16 + r16;
                 if (t < nvalid) {
                     dst[(t0 + t) * D * H + (int64_t) h * D + col0 + c] = (ag[e] * qs[e] + o[e]) * scale;
                 }
@@ -843,10 +832,10 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
 
         // S^T = a_C S^T + d^T Kd. No barrier after it: the next chunk only rewrites dth/dtl/kdt after its first barrier.
         {
-            const gdn_v16h ph = gdn_frag(&dth[ct * 16 + r16][0]), pl = gdn_frag(&dtl[ct * 16 + r16][0]);
+            const wf16_frag ph = wf16_load(&dth[ct * 16 + r16][0], hi16), pl = wf16_load(&dtl[ct * 16 + r16][0], hi16);
 #pragma unroll
             for (int it = 0; it < NI; ++it) {
-                const gdn_v16h kq = gdn_frag(&kdt[(ih * NI + it) * 16 + r16][0]);
+                const wf16_frag kq = wf16_load(&kdt[(ih * NI + it) * 16 + r16][0], hi16);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     acc[it][e] *= al;
@@ -861,7 +850,7 @@ __global__ void __launch_bounds__(256, 1) gdn_chunk_fused(const gdn_chunk_args p
     for (int it = 0; it < NI; ++it) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int c = ct * 16 + 2 * e + hi16, i = (ih * NI + it) * 16 + r16;
+            const int c = ct * 16 + wf16_row(hi16, e), i = (ih * NI + it) * 16 + r16;
             state_out[(int64_t) h * D * D + (int64_t) (col0 + c) * D + i] = acc[it][e];
         }
     }
@@ -972,7 +961,7 @@ static bool gdn_chunked_enabled() {
 static bool gdn_chunked_runs(const int cc, const int64_t n_tokens, const int64_t n_seqs, const int64_t rq3, const int K,
         const float * q, const float * k, const int64_t sq1, const int64_t sq2) {
     const int64_t tail = K > 1 ? K : 0;
-    return gdn_chunked_enabled() && GGML_CUDA_CC_IS_RDNA3(cc) && n_seqs == 1 && rq3 == 1 && n_tokens - tail >= 64 &&
+    return gdn_chunked_enabled() && wf16_supported(cc) && n_seqs == 1 && rq3 == 1 && n_tokens - tail >= 64 &&
            (uintptr_t) q % 16 == 0 && (uintptr_t) k % 16 == 0 && sq1 % 4 == 0 && sq2 % 4 == 0;
 }
 

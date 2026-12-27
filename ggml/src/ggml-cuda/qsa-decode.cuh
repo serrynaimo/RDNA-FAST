@@ -80,7 +80,7 @@ static __global__ __launch_bounds__(256) void qsa_decode_merge(
     out[row*256 + d] = sum > 0.0f ? value/sum : 0.0f;
 }
 
-// [TAG_QSA_CAPS] any gfx11 (RDNA3 / RDNA3.5), head size 256, any GQA (WMMA up to 16 query heads per KV head, scalar
+// [TAG_QSA_CAPS] RDNA3, RDNA3.5 and RDNA4 (wf16_supported), head size 256, any GQA (WMMA up to 16 query heads per KV head, scalar
 // beyond), K and V of one type: f16, or q8_0 / q4_0 read in place (rows 4-byte aligned)
 bool ggml_cuda_flash_attn_ext_qsa_decode_supported(const int device, const ggml_tensor * dst) {
     const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * m = dst->src[3], * ids = dst->src[5];

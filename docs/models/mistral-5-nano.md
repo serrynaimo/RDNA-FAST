@@ -71,6 +71,8 @@ RAM.
   [`IQ2_XXS`](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf)
   (28.2 GB, 85.6%) should leave next to nothing for the CPU.
 - **More accurate:** the IQ3_XXS above, with about 12 GB more of its experts in VRAM than on a 20 GB card.
+- **Worth a try: our indexer kernel.** `set ROCMFPX_RDNA4_KERNELS=1` (releases after v1.2.14) uses it for the step that
+  picks the 2,048 tokens. It has never run on an RDNA4 card.
 
 ## What we learned
 

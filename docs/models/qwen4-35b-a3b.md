@@ -109,7 +109,8 @@ Planned VRAM: about 28 GB with MTP drafting, 26.5 GB without.
 - **Why MTP here.** Its drafts use experts that a 20 GB card has to leave to the CPU. Here all of them are in VRAM.
 - **Why `-ub 2048`.** No experts have to be uploaded, so larger batches should gain nothing, and 2 GB of VRAM stay
   free.
-- **Slower with depth.** Our sparse-attention kernels are for RDNA3; here the attention reads the whole cache.
+- **Worth a try: our sparse attention.** `set ROCMFPX_RDNA4_KERNELS=1` (releases after v1.2.14) runs it on RDNA4's
+  matrix cores. Without it, long prompts lose speed with depth. It has never run on an RDNA4 card.
 
 ## Long contexts with an 8-bit cache: page the K/V cache
 
@@ -146,8 +147,8 @@ RX 7900 XT 20 GB, 26 December 2026, 128k of context with an 8-bit cache, one slo
 - **320 MiB is enough.** Twice as much made long prompts 6% faster and answers no faster. The cache takes 1.5 GB of RAM
   at 128k with 8 bits.
 - **Prefer RAM.** Use the SSD only when RAM is short, on a drive with fast random reads and without NTFS compression.
-- **RDNA3 cards only.** It needs flash attention, K and V of the same type and, with several slots, `--kv-unified`; the
-  log says why when it stays off. Not tested with images.
+- **RDNA3 cards, or RDNA4 with the switch above.** It needs flash attention, K and V of the same type and, with several
+  slots, `--kv-unified`; the log says why when it stays off. Not tested with images.
 
 ## What we learned
 

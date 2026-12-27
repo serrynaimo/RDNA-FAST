@@ -100,6 +100,8 @@ Planned VRAM: about 20 GB, plus 2 GB for the vision projector.
 
 - **Why INT4.** RDNA4 has a matrix-core kernel for checking a draft with Q4_K weights. NVFP4 falls back to 8-bit
   integers, which took 1.7-2.1 times as long on the RX 7900 XT.
+- **Worth a try: NVFP4 with our kernels.** `set ROCMFPX_RDNA4_KERNELS=1` (releases after v1.2.14) runs NVFP4 on RDNA4's
+  matrix cores, which could make it the better file here too. It has never run on an RDNA4 card.
 - **Worth a try: faster prompts.** `set ROCMFPX_FP8_GEMM=1` sends prompts through RDNA4's FP8 matrix cores, for a
   little accuracy. It has never run on an RDNA4 card ([flags](../FLAGS.md#environment-variables)).
 

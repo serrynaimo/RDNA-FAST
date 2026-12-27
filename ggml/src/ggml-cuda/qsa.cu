@@ -8,7 +8,6 @@
 #include <type_traits>
 #include "qsa-decode.cuh"
 
-typedef short v16s __attribute__((ext_vector_type(16)));
 typedef float v8f  __attribute__((ext_vector_type(8)));
 
 #define QSA3_L2E 1.4426950408889634f
@@ -20,18 +19,6 @@ static __device__ __forceinline__ float qsa3_h2f(const uint16_t h) { return (flo
 // union builder, kernel A: per query row, check that the (validity-transformed) row is non-decreasing; if not,
 // rank-sort it into srow[q] and set sflag[q]. Sentinel 0x7FFFFFFF for invalid (-1 / >= nk) entries.
 #define QSA3_SENT 0x7FFFFFFF
-
-// The QSA kernels use the gfx11 wave32 WMMA builtin; ggml_cuda_qsa_caps() admits RDNA3 and RDNA3.5 (gfx1100..1103,
-// gfx1150..1153), so other AMD targets (RDNA4 has a different gfx12 WMMA encoding) compile a trap here that never runs.
-template <typename V, typename A>
-static __device__ __forceinline__ A qsa_wmma_f16(const V a, const V b, const A c) {
-#if defined(RDNA3)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#else
-    NO_DEVICE_CODE;
-    return c;
-#endif // defined(RDNA3)
-}
 
 __global__ __launch_bounds__(256) void qsa3_rows_kernel(
         const int * __restrict__ ids, const size_t i1, const int ns, const int nk, int * __restrict__ srow, int * __restrict__ sflag) {
@@ -223,6 +210,9 @@ struct qsa3_layout {
 // per chunk (16 keys). f16 K/V come from the packed layouts (src[8], src[9]); q8_0 / q4_0 are read from the cache rows:
 // K as raw blocks one chunk ahead (dequantized at use, so the prefetch still overlaps the softmax), V through the wave's
 // LDS stage (qsa-kv.cuh), stored before the first barrier and gathered after the second.
+// WF16_GFX12 (RDNA4, see wmma-f16.cuh): a lane of half hi holds 8 instead of 16 values of A and B, so it reads half of each
+// f16 row, and its 8 sums belong to the consecutive keys resp. dims 8*hi + e, not to 2*e + hi. So the probabilities of a
+// lane are already its part of P.
 template <int G, int GQA, ggml_type T>
 __global__ __launch_bounds__(256) void qsa3_attn_kernel(
         const float * __restrict__ q, const char * __restrict__ kd, const char * __restrict__ vd,
@@ -249,7 +239,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
     const qsa3_mask_t<G> * gmsk = umask + (size_t) g * s.cap;
     const int nchunks = ucount[g] >> 2;
 
-    v16s qf[3][2];
+    qsa_frag qf[3][2];
     {
         uint16_t * stage = reinterpret_cast<uint16_t *>(&part[0][0][0]) + w * (48 * 32);   // 3 KB per wave, row stride 64 B
         const _Float16 hs = (_Float16) s.scale;
@@ -271,8 +261,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
         for (int i = 0; i < 3; ++i)
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
-                const uint16_t * src = stage + (16*i + r) * 32 + 16*t;
-                qf[i][t] = __builtin_bit_cast(v16s, (uint4[2]){*reinterpret_cast<const uint4 *>(src), *reinterpret_cast<const uint4 *>(src + 8)});
+                qf[i][t] = __builtin_bit_cast(qsa_frag, wf16_load(stage + (16*i + r) * 32 + 16*t, hi));
             }
         __syncthreads();
     }
@@ -312,14 +301,12 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
         const uint32_t v = (j < 2 ? b01 : b23) >> (16 * (j & 1)) & 0xFFFFu;
         return v == 0xFFFFu ? 0 : (int) v;
     };
-    auto load_k = [&](const uint32_t b01, const uint32_t b23, v16s * kf) {
+    auto load_k = [&](const uint32_t b01, const uint32_t b23, qsa_frag * kf) {
         const int kb = blk_of(b01, b23, r >> 2);
         const uint16_t * krow = pkg + (size_t) kb * 1024 + (r & 3) * 16 + w * 128;
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
-            const uint4 lo  = *reinterpret_cast<const uint4 *>(krow + t*64);
-            const uint4 hi4 = *reinterpret_cast<const uint4 *>(krow + t*64 + 8);
-            kf[t] = __builtin_bit_cast(v16s, (uint4[2]){lo, hi4});
+            kf[t] = __builtin_bit_cast(qsa_frag, wf16_load(krow + t*64, hi));
         }
     };
     // quantized: lane r (both halves) reads block w of key r of the chunk, K and V
@@ -330,7 +317,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
     };
 
     uint32_t b01 = 0, b23 = 0, mm[NM] = {};
-    v16s kf[2];
+    qsa_frag kf[2];
     qsa_block_raw<T> kraw, vraw;
     if (nchunks > 0) {
         load_desc(0, b01, b23, mm);
@@ -338,19 +325,29 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
     }
 
     for (int c = 0; c < nchunks; ++c) {
-        if constexpr (quant) { qsa_k_frags<T>(kraw, odd, kf[0], kf[1]); }
+        if constexpr (quant) { qsa_k_frags<T>(kraw, odd, hi, kf[0], kf[1]); }
         v8f sc[3];
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) { sc[i][e] = 0.f; }
 #pragma unroll
-            for (int t = 0; t < 2; ++t) { sc[i] = qsa_wmma_f16(kf[t], qf[i][t], sc[i]); }
+            for (int t = 0; t < 2; ++t) { sc[i] = wf16_mma(kf[t], qf[i][t], sc[i]); }
         }
-        v16s vf[2];
+        qsa_frag vf[2];
         if constexpr (quant) {
             if (hi == 0) { qsa_v_stage_store<T>(vstage[w], r, vraw, odd); }
         } else {
+#if defined(WF16_GFX12)
+            const int kb0 = blk_of(b01, b23, 2*hi), kb1 = blk_of(b01, b23, 2*hi + 1);
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const int d = 32*w + 16*t + r;
+                const uint2 v0 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb0 * 1024 + d * 4);
+                const uint2 v1 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb1 * 1024 + d * 4);
+                vf[t] = __builtin_bit_cast(qsa_frag, (uint2[2]){v0, v1});
+            }
+#else
             const int kb0 = blk_of(b01, b23, 0), kb1 = blk_of(b01, b23, 1), kb2 = blk_of(b01, b23, 2), kb3 = blk_of(b01, b23, 3);
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
@@ -359,12 +356,13 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
                 const uint2 v1 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb1 * 1024 + d * 4);
                 const uint2 v2 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb2 * 1024 + d * 4);
                 const uint2 v3 = *reinterpret_cast<const uint2 *>(pvg + (size_t) kb3 * 1024 + d * 4);
-                vf[t] = __builtin_bit_cast(v16s, (uint2[4]){v0, v1, v2, v3});
+                vf[t] = __builtin_bit_cast(qsa_frag, (uint2[4]){v0, v1, v2, v3});
             }
+#endif // defined(WF16_GFX12)
         }
         // --- prefetch next chunk's descriptor and K (f16 fragments, or raw K and V blocks) ---
         uint32_t nb01 = 0, nb23 = 0, nmm[NM] = {};
-        v16s kfn[2];
+        qsa_frag kfn[2];
         if (c + 1 < nchunks) {
             load_desc(c + 1, nb01, nb23, nmm);
             if constexpr (quant) { load_raw(nb01, nb23, kraw, vraw); } else { load_k(nb01, nb23, kfn); }
@@ -395,8 +393,13 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
             }
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
+#if defined(WF16_GFX12)
+                const int j = 2*hi + (e >> 2), cc = e & 3;
+                const uint32_t mk = hi ? mask_of(mm, 2 + (e >> 2)) : mask_of(mm, e >> 2);
+#else
                 const int j = e >> 1, cc = 2*(e & 1) + hi;
                 const uint32_t mk = mask_of(mm, j);
+#endif // defined(WF16_GFX12)
                 const bool kv = (mk >> (own_qi * 4 + cc)) & 1u;
                 if (maskq && kv) { scf[e] += qsa3_h2f(maskq[4 * blk_of(b01, b23, j) + cc]); }
                 if (!kv) { scf[e] = -INFINITY; }
@@ -413,6 +416,15 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
             ls += __shfl_xor(ls, 16);
             l = l * alpha + ls;
             m = mnew;
+#if defined(WF16_GFX12)
+            uint32_t pp[4];
+#pragma unroll
+            for (int e2 = 0; e2 < 4; ++e2) {
+                pp[e2] = (uint32_t) qsa3_f2h(p[2*e2]) | ((uint32_t) qsa3_f2h(p[2*e2+1]) << 16);
+            }
+            ptile[w][r*2+hi] = make_uint4(pp[0], pp[1], pp[2], pp[3]);
+            if (hi == 0) { alpha_s[own_row] = alpha; }
+#else
             uint32_t pp[4], po[4];
 #pragma unroll
             for (int e2 = 0; e2 < 4; ++e2) {
@@ -434,6 +446,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
                                              (uint32_t) ph[12] | ((uint32_t) ph[13] << 16), (uint32_t) ph[14] | ((uint32_t) ph[15] << 16));
                 alpha_s[own_row] = alpha;
             }
+#endif // defined(WF16_GFX12)
         }
         __syncthreads();
         float al[3];
@@ -447,12 +460,12 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
 #pragma unroll
                     for (int e = 0; e < 8; ++e) { O[i][t][e] *= al[i]; }
         }
-        if constexpr (quant) { qsa_v_stage_load<T>(vstage[w], r, vf[0], vf[1]); }
+        if constexpr (quant) { qsa_v_stage_load<T>(vstage[w], r, hi, vf[0], vf[1]); }
 #pragma unroll
         for (int i = 0; i < 3; ++i) {
-            const v16s pf = __builtin_bit_cast(v16s, (uint4[2]){ptile[i][r*2+0], ptile[i][r*2+1]});
+            const qsa_frag pf = __builtin_bit_cast(qsa_frag, wf16_load(&ptile[i][r*2], hi));
 #pragma unroll
-            for (int t = 0; t < 2; ++t) { O[i][t] = qsa_wmma_f16(vf[t], pf, O[i][t]); }
+            for (int t = 0; t < 2; ++t) { O[i][t] = wf16_mma(vf[t], pf, O[i][t]); }
         }
         if constexpr (!quant) { kf[0] = kfn[0]; kf[1] = kfn[1]; }
         b01 = nb01; b23 = nb23;
@@ -470,7 +483,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
 #pragma unroll
         for (int t = 0; t < 2; ++t)
 #pragma unroll
-            for (int e = 0; e < 8; ++e) { ostage[r * 32 + 16*t + 2*e + hi] = li > 0.f ? O[i][t][e] / li : 0.f; }
+            for (int e = 0; e < 8; ++e) { ostage[r * 32 + 16*t + wf16_row(hi, e)] = li > 0.f ? O[i][t][e] / li : 0.f; }
         __syncthreads();
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -486,13 +499,13 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
     }
 }
 
-// [TAG_QSA_CAPS] The QSA kernels for one attention shape on a device with compute capability cc. Both need gfx11 wave32
-// WMMA (RDNA3 gfx1100..1103 and RDNA3.5 gfx1150..1153; RDNA4's gfx12 WMMA has another fragment layout), head size 256
+// [TAG_QSA_CAPS] The QSA kernels for one attention shape on a device with compute capability cc. Both need the f16 WMMA of
+// wmma-f16.cuh (RDNA3 gfx1100..1103, RDNA3.5 gfx1150..1153, RDNA4 only with its switch), head size 256
 // and K, V of one type: f16, or q8_0 / q4_0 read from the cache in place. Decode takes any GQA (WMMA up to 16 query heads
 // per KV head, scalar beyond); the prompt kernel fills its 48 rows with 4 queries x 12 heads, 6 queries x 8 heads
 // (Qwen4-35B-A3B: 16 query heads on 2 KV heads) or 8 queries x 6 heads.
 uint32_t ggml_cuda_qsa_caps(const int cc, const int64_t head_size, const int64_t gqa, const ggml_type type_k, const ggml_type type_v) {
-    if (!GGML_CUDA_CC_IS_RDNA3(cc) || head_size != 256 || gqa < 1 || type_k != type_v || !qsa_kv_type_supported(type_k)) {
+    if (!wf16_supported(cc) || head_size != 256 || gqa < 1 || type_k != type_v || !qsa_kv_type_supported(type_k)) {
         return 0;
     }
     uint32_t caps = GGML_CUDA_QSA_DECODE;

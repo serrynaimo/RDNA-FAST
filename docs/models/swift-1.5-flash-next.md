@@ -69,7 +69,8 @@ Not measured: we have no R9700, so please report what you see. Use the `gfx120X`
 **Same files, same command.** `--expert-cache auto` fills the additional 12 GB with experts. The rest should then fit
 into 32 GB of RAM, so none of them is read from the SSD.
 
-- **Slower with depth.** Our sparse-attention kernels are for RDNA3; here the attention reads the whole cache.
+- **Worth a try: our sparse attention.** `set ROCMFPX_RDNA4_KERNELS=1` (releases after v1.2.14) runs it on RDNA4's
+  matrix cores. Without it, long prompts lose speed with depth. It has never run on an RDNA4 card.
 
 ## What we learned
 
