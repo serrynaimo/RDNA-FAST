@@ -13,8 +13,9 @@ programs: the experts take all the RAM there is.
 ## Files
 
 - [`NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS.gguf`](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-IQ3_XXS.gguf)
-  (40.6 GB), Xylolabs' 3-bit quant. Its KL divergence from Mistral's MXFP4 weights is 0.095, with the same top token
-  87.9% of the time (Xylolabs' figures).
+  (41.4 GB), Xylolabs' 3-bit quant. Its KL divergence from Mistral's MXFP4 weights is 0.022, with the same top token
+  94.2% of the time (Xylolabs' figures). Xylolabs replaced the file on 27 December 2026; the one before (40.6 GB, KL
+  divergence 0.095) is the one we measured below, so download it again if you have that one.
 - The chat template in this repository,
   [`models/templates/mistralai-NemoChonk.jinja`](../../models/templates/mistralai-NemoChonk.jinja): the GGUF carries
   none. It handles tool calls, the reasoning and `reasoning_effort`.
@@ -60,6 +61,24 @@ rest with the command above.
 | Two answers at once | 35.8 t/s each, 57 together |
 | A 17k-token conversation back from the SSD | 4 s instead of 33 s |
 | The same after a server restart | 2.8 s |
+
+## Radeon AI PRO R9700
+
+Not measured: we have no R9700. The settings follow from which of our kernels run on RDNA4 and from the planned
+memory use; please report what you see. Use the `gfx120X` package of a
+[release](https://github.com/serrynaimo/RDNA-FAST/releases) or build for `gfx1201`.
+
+**Same command, smaller file:**
+[`IQ2_S`](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-IQ2_S.gguf)
+(34.0 GB). `--expert-cache auto` then holds all but a few GB of the experts in VRAM, and the rest fits into RAM. Xylolabs
+gives it a KL divergence of 0.054, with the same top token 91.1% of the time. We have not run it.
+
+- **Fastest, less accurate:** the
+  [`IQ2_XXS`](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf)
+  (28.2 GB, KL divergence 0.166, 85.6%) should leave next to nothing for the CPU.
+- **More accurate:** the IQ3_XXS of the recipe, with about 12 GB more of its experts in VRAM than on a 20 GB card.
+- **What does not carry over.** Our kernel for the indexer that picks the 2,048 tokens is for RDNA3; RDNA4 uses
+  llama.cpp's for that step. Everything else works the same.
 
 ## What we learned
 

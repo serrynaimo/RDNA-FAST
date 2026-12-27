@@ -103,6 +103,37 @@ this machine: with fewer the model spills out of VRAM, its MoE expert cache fits
 on the CPU, which answer slower, and MTP drafting does not fit in the 32 GB of RAM. The edit row is n-gram drafting,
 the best of three edits; LM Studio's settings offer no n-gram drafting.</sub>
 
+## Radeon AI PRO R9700
+
+Not measured: we have no R9700. The settings follow from which of our kernels run on RDNA4 and from the planned
+memory use; please report what you see. Use the `gfx120X` package of a
+[release](https://github.com/serrynaimo/RDNA-FAST/releases) or build for `gfx1201`.
+
+**The whole model fits into 32 GB, so drop the expert handoff.** In the command above, take out
+`--expert-cache auto --vram-reserve-mib 2048` (keep `-ot per_layer_token_embd=CPU`) and replace the cache and drafting
+lines with:
+
+```
+  -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
+  -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 ^
+  --spec-type "draft-mtp,ngram-map-k4v" --spec-draft-n-max 3 --spec-draft-p-min 0.6 ^
+```
+
+**v1.2.7 to v1.2.14 cannot start this model with MTP drafting** (`failed to create MTP context`). With those, keep the
+`--spec-type ngram-map-k4v --spec-draft-n-max 4` line of the command above.
+
+Planned VRAM with Swift's Q4_K_XL: about 28 GB with MTP drafting, 26.5 GB without. Unsloth's UD-Q5_K_M needs about 2 GB
+more, which is tight beside a Windows desktop.
+
+- **Why MTP here and not on 20 GB.** The MTP head lost on the RX 7900 XT because its drafts route to experts that are not
+  in VRAM, and the CPU has to compute them. With every expert in VRAM that cost is gone. The head is in Swift's file and
+  takes about 1 GB.
+- **Why `-ub 2048`.** 4,096 pays on 20 GB because every prompt batch uploads the missing experts. Here nothing is
+  uploaded, and the smaller batch saves 2 GB.
+- **What does not carry over.** Our sparse-attention kernels are for RDNA3. On RDNA4 Qwen4 computes its attention over
+  the whole cache, so expect long prompts to lose speed with depth, unlike in the table above. `--sparse-kv-vram` below
+  does nothing there either.
+
 ## Long contexts with an 8-bit cache: page the K/V cache
 
 Experimental and off by default; it needs a build newer than v1.2.14.

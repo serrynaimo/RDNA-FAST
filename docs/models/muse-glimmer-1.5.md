@@ -127,17 +127,47 @@ What sampled drafts add at temperature 1, on 24 December 2026 (v1.2.11, INT4 fil
 | Code edits | 171 t/s | 131 t/s |
 | Prose | 57 t/s | 55 t/s |
 
-## 24 GB cards and up
+## RX 7900 XTX and Radeon PRO W7800
 
-With 24 GB (RX 7900 XTX, Radeon PRO W7800, Radeon AI PRO R9700) the drafter fits beside 192k of context and full-speed
-prompts. In the command above, replace the `-c` and `-ctk` lines with:
+With 24 GB (RX 7900 XTX) or 32 GB (Radeon PRO W7800) the drafter fits beside 192k of context and full-speed prompts. In
+the command above, replace the `-c` and `-ctk` lines with:
 
 ```
   -c 196608 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
   -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 ^
 ```
 
-That needs about 20 GB. Not measured on a 24 GB card yet.
+That needs about 20 GB. Not measured on these cards yet.
+
+## Radeon AI PRO R9700
+
+Not measured: we have no R9700. The settings follow from which of our kernels run on RDNA4 and from the planned
+memory use; please report what you see. Use the `gfx120X` package of a
+[release](https://github.com/serrynaimo/RDNA-FAST/releases) or build for `gfx1201`.
+
+**Take the INT4 file here, not NVFP4**, and use the 32 GB for 192k of context and full-size prompt batches:
+
+```
+llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf ^
+  --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf ^
+  ...
+  -c 196608 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
+  -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 ^
+```
+
+The other lines, the drafter's among them, stay as above. Planned VRAM: about 20 GB, plus about 2 GB for the vision
+projector, which has room on the card without `--no-mmproj-offload`.
+
+- **Why INT4.** With the drafter, most of the time goes into checking 16 tokens at once. RDNA4 has a matrix-core kernel
+  for such small batches of Q4_K, tuned on an RX 9070 XT. Our NVFP4 kernels are written for the RX 7000 series only, so
+  NVFP4 falls back to 8-bit integers, which took 1.7-2.1 times as long as Q4_K for a check on the RX 7900 XT. NVFP4
+  stays the more accurate file (Meta: 1.3% against 2.0% average loss).
+- **What carries over.** The 8-bit KV cache is read in place by the matrix-core attention, and the drafter, sampled
+  drafts and the SSD cache work as on the RX 7900 XT.
+- **What does not.** Our 16-bit prompt kernel is for RDNA3; prompts run on llama.cpp's 8-bit kernel with its RDNA4
+  tuning.
+- **Worth a try:** `set ROCMFPX_FP8_GEMM=1` sends prompts through RDNA4's FP8 matrix cores. It has never run on an RDNA4
+  card and costs a little accuracy ([flags](../FLAGS.md#environment-variables)).
 
 ## What we learned
 
@@ -170,5 +200,5 @@ That needs about 20 GB. Not measured on a 24 GB card yet.
   `is not sameas false`, so every chat request fails. Written as `is not false` and `is false` (three tests, all in
   the tool part), set as the model's prompt template in LM Studio, the template renders the same prompts as this
   server. LM Studio's DFlash setting loaded the drafter but never drafted.
-- **Not tested yet:** the drafter on a 24 GB card, video input (needs `ffmpeg` on the PATH), and Meta's hybrid KV
+- **Not tested yet:** the drafter on a 24 or 32 GB card, video input (needs `ffmpeg` on the PATH), and Meta's hybrid KV
   cache with 4-bit global layers (llama.cpp #35154, open).

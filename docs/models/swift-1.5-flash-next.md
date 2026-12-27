@@ -62,6 +62,20 @@ bench without the SSD cache, the better of its two sessions.
 | Two-agent session: prompts at 4k / 17k / 41k depth | 954 / 913 / 962 t/s |
 | Two-agent session: answers at 4k / 17k / 41k depth | 49.9 / 53.1 / 50.9 t/s |
 
+## Radeon AI PRO R9700
+
+Not measured: we have no R9700. The settings follow from which of our kernels run on RDNA4 and from the planned
+memory use; please report what you see. Use the `gfx120X` package of a
+[release](https://github.com/serrynaimo/RDNA-FAST/releases) or build for `gfx1201`.
+
+**Same files, same command.** The model is still larger than the card, so the expert handoff stays. `--expert-cache auto`
+fills the additional 12 GB with experts by itself, and the CPU computes that much less. The experts that remain should
+then all fit into the RAM copy with 32 GB of RAM, so the SSD is no longer read for them.
+
+- **Keep MTP drafting and the f16 cache.** Both work the same there.
+- **What does not carry over.** Our sparse-attention kernels are for RDNA3. On RDNA4 the attention reads the whole cache,
+  so long prompts lose speed with depth.
+
 ## What we learned
 
 - **RAM decides the speed.** The CPU computes the experts the VRAM cache misses, fastest from the RAM copy. Close

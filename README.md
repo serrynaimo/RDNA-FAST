@@ -135,7 +135,7 @@ RX 7900 XT and what we learned running it.
 | **Muse Glimmer 1.5** NVFP4 | Meta's dense 30B for agents and coding, with vision: trained for 4-bit weights, and Meta's drafter triples the speed of code | 21.2 GB with the projector and the drafter | 128k | 38-120 t/s | [Recipe](docs/models/muse-glimmer-1.5.md) |
 | **Swift Qwen4 35B-A3B** Q4_K_XL | Agent work and long documents: UkisAI's fine-tune of Qwen's 35B MoE, with vision and the fastest long prompts here; thinks about half as much; needs 32 GB of RAM | 65.7 GB with the BF16 n-gram table | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 40-65 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
-| **Mistral 5 Nano** IQ3_XXS | Mistral's 95B MoE preview, bigger than the card: sparse attention keeps long prompts near 600 t/s; needs 32 GB of RAM | 40.6 GB | 128k | 45-55 t/s | [Recipe](docs/models/mistral-5-nano.md) |
+| **Mistral 5 Nano** IQ3_XXS | Mistral's 95B MoE preview, bigger than the card: sparse attention keeps long prompts near 600 t/s; needs 32 GB of RAM | 41.4 GB | 128k | 45-55 t/s | [Recipe](docs/models/mistral-5-nano.md) |
 | **Inkling 2 Mini** NVFP4 | Thinking Machines' 26B MoE with vision and a long context | 17.6 GB | 128k | ~83 t/s | [Recipe](docs/models/inkling-2-mini.md) |
 | **Swift 1.5 27B** IQ4_XS | A dense 27B for agent work, with vision | 15.5 GB | 96k | 65-75 t/s | [Recipe](docs/models/swift-1.5-27b.md) |
 
@@ -259,6 +259,19 @@ switch in [Environment variables](docs/FLAGS.md#environment-variables).
   their scales once per tile. Both come from rdna-boosts; they build for
   gfx1201 and the attention passes against the CPU when forced on the RX 7900
   XT, but neither has run on an RDNA4 card here.
+- **Radeon AI PRO R9700 (RDNA4, 32 GB).** Every recipe has a section with the file and settings that should be fastest
+  there. They follow from which kernels run on RDNA4 and from the planned memory use; none of it is measured, as we have
+  no RDNA4 card.
+
+  | Model | File on an R9700 | What changes | VRAM, planned |
+  |---|---|---|---:|
+  | [Muse Glimmer 1.5](docs/models/muse-glimmer-1.5.md#radeon-ai-pro-r9700) | INT4 Q4_K instead of NVFP4 | 192k, bigger prompt batches | 20 GB |
+  | [Swift Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md#radeon-ai-pro-r9700) | Q4_K_XL | whole model in VRAM, MTP drafting | 28 GB |
+  | [Swift 1.5 27B](docs/models/swift-1.5-27b.md#radeon-ai-pro-r9700) | Q4_K_M instead of IQ4_XS | 128k, 8-bit KV cache | 23.5 GB |
+  | [Inkling 2 Mini](docs/models/inkling-2-mini.md#radeon-ai-pro-r9700) | NVFP4 | f16 KV cache, DFlash2 drafter | 25 GB |
+  | [Swift 1.5 Flash-Next](docs/models/swift-1.5-flash-next.md#radeon-ai-pro-r9700) | Q2_0 | nothing; more experts in VRAM | fills the card |
+  | [Mistral 5 Nano](docs/models/mistral-5-nano.md#radeon-ai-pro-r9700) | IQ2_S instead of IQ3_XXS | more experts in VRAM | fills the card |
+
 - **Cards with 24 GB or more: DFlash2, DSpine and DSpark.** A block drafter (`-md`,
   e.g. the Qwen3.8-27B DFlash2 GGUF, Q8_0 2.06 GB) drafts a whole block of
   tokens per pass, for about 3-5 GB of memory on top of the model. On the

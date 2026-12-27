@@ -53,6 +53,32 @@ RX 7900 XT 20 GB, ROCm 10.2, the command above, greedy answers, 3 December 2026 
 | Two requests at once | 121 t/s together |
 | VRAM after the 100k prompt | 19.6 GB, nothing spilled to shared memory |
 
+## Radeon AI PRO R9700
+
+Not measured: we have no R9700. The settings follow from which of our kernels run on RDNA4 and from the planned
+memory use; please report what you see. Use the `gfx120X` package of a
+[release](https://github.com/serrynaimo/RDNA-FAST/releases) or build for `gfx1201`.
+
+Same file. The 32 GB have room for an unquantized KV cache, larger prompt batches, the vision projector and a drafter,
+[`Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf`](https://huggingface.co/maternion/Inkling-2-Mini-DFlash2-GGUF/blob/main/Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf)
+(0.5 GB). In the command above, leave out `--no-mmproj-offload` and replace the cache and drafting lines with:
+
+```
+  -ctk f16 -ctv f16 -b 2048 -ub 2048 ^
+  -md Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf -ngld 999 ^
+  --spec-type draft-dflash --spec-draft-n-max 3 --spec-draft-n-ubatch 256 ^
+```
+
+Planned VRAM: about 25 GB without the projector.
+
+- **Why f16.** With a quantized cache Inkling rotates Q, K and V before every store and rotates the result back, and
+  long batches convert the cache to f16 again. An f16 cache skips all of that.
+- **The drafter is for one request at a time.** On the RX 7900 XT it took one request from 70 to 102 t/s and made two at
+  once slower. If two agents work side by side, keep the `ngram-map-k4v` line.
+- **What does not carry over.** Our matrix-core kernel for NVFP4 experts is for the RX 7000 series; here they run on the
+  8-bit integer kernel. ggml-org's IQ4_NL uses that kernel too and read prompts about 6% faster with it on the
+  RX 7900 XT, at twice the KL divergence. We would keep the NVFP4.
+
 ## What we learned
 
 - **128k needs RDNA-FAST's attention for long batches.** Inkling adds a learned bias per head to attention, by the

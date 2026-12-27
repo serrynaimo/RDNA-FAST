@@ -70,6 +70,36 @@ down while staying above Hermes' 64,000-token minimum. The other quants ran at 9
 since. The better of two runs (IQ4_XS: best of four runs of v1.1.0, Q4_K_M: one). LM Studio's Q4_K_S and Q4_K_M (runtime
 2.64.0) sit at the edge of the card's memory and read every prompt again in full.</sub>
 
+## Radeon AI PRO R9700
+
+Not measured: we have no R9700. The settings follow from which of our kernels run on RDNA4 and from the planned
+memory use; please report what you see. Use the `gfx120X` package of a
+[release](https://github.com/serrynaimo/RDNA-FAST/releases) or build for `gfx1201`.
+
+**Take the
+[Q4_K_M](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27B-GGUF/blob/main/Swift-1.5-Qwen3.8-27B-Q4_K_M.gguf)
+(17.4 GB) here, not the IQ4_XS**, with 128k of context and an 8-bit KV cache:
+
+```
+llama-server -m Swift-1.5-Qwen3.8-27B-Q4_K_M.gguf --mmproj mmproj-Qwen3.8-27B-BF16.gguf ^
+  ...
+  -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
+  -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -b 2048 -ub 2048 ^
+```
+
+The other lines stay as above, without `--no-mmproj-offload`: the vision projector fits on the card, and images answer
+sooner. Planned VRAM: about 23.5 GB, plus about 1.6 GB for the projector.
+
+- **Why Q4_K_M.** MTP checks up to 5 tokens at once. From 3 tokens on, RDNA4 has a matrix-core kernel for Q4_K, tuned on
+  an RX 9070 XT, and none for IQ4_XS. Q4_K_M lost on the RX 7900 XT because it spilled out of the 20 GB.
+- **More accuracy for some speed:**
+  [Q5_K_M](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-27B-GGUF/blob/main/Swift-1.5-Qwen3.8-27B-Q5_K_M.gguf)
+  (20.9 GB) uses the same kernel and still fits.
+- **What does not carry over.** Our 16-bit prompt kernel is for RDNA3; prompts run on llama.cpp's 8-bit kernel with its
+  RDNA4 tuning.
+- **Worth a try:** `set ROCMFPX_FP8_GEMM=1` sends prompts through RDNA4's FP8 matrix cores. It has never run on an RDNA4
+  card and costs a little accuracy ([flags](../FLAGS.md#environment-variables)).
+
 ## What we learned
 
 - **IQ4_XS over K-quants.** On AMD cards the IQ quants are smaller than K-quants of similar quality and decode faster:
