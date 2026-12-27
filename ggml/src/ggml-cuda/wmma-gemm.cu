@@ -35,7 +35,7 @@ static int wmma_gemm_env(const char * name, int def) {
 
 // Every gfx11 chip (RDNA3, RDNA3.5): the library uses the gfx11 WMMA builtins, which all of them have and RDNA4 (gfx12,
 // other operand vectors) does not. Configurations are tuned upstream for gfx1100 and gfx1151 only; wmma-gemm.cmake builds
-// the desktop chips (gfx1101, gfx1102) with the gfx1100 ones and the other iGPUs (gfx1103, gfx1150, gfx1152) with the
+// the desktop chips (gfx1101, gfx1102) with the gfx1100 ones and the other iGPUs (gfx1103, gfx1150, gfx1152, gfx1153) with the
 // gfx1151 ones. Speed off gfx1100 is not measured; a chip whose library was not built stays on MMQ.
 static const char * wmma_gemm_arch(const int cc) {
     switch (cc - GGML_CUDA_CC_OFFSET_AMD) {
@@ -46,6 +46,7 @@ static const char * wmma_gemm_arch(const int cc) {
         case 0x1150: return "gfx1150";
         case 0x1151: return "gfx1151";
         case 0x1152: return "gfx1152";
+        case 0x1153: return "gfx1153";
         default:     return nullptr;
     }
 }

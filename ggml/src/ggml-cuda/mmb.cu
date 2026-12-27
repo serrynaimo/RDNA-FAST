@@ -60,6 +60,7 @@ __global__ void mmb_cvt_f32_bf16(const float * __restrict__ x, uint16_t * __rest
 }
 
 }
+#include "wmma-gemm.cuh"
 #include "mmb-quant.cuh"
 namespace {
 
@@ -902,6 +903,39 @@ uint16_t * ggml_cuda_mmb_cache_reserve(ggml_backend_cuda_context & ctx, const gg
     return ggml_cuda_mmb_slot_reserve(ctx, 0, t, n);
 }
 
+#if defined(GGML_USE_HIP)
+// [TAG_MMB_RDNA3_5] the weight types that go to the f16 WMMA GEMM or int8 MMQ on RDNA3.5 too: this path has no kernel of its own
+// for them, they take the generic decode of mmb_load_quant_tile. The types with one (IQ4_NL, Q6_K, Q5_1, Q4_0_ROCMI4) stay, and
+// so do Q5_0 and MXFP4, which came out even.
+// Measured on the RX 7900 XT (gfx1100, 2026-12-27, ROCm 10.2), not on RDNA3.5. For Q4_0_ROCMI4, which has gfx1151 numbers
+// (this path against MMQ, 1.28x and 1.25x), the same shapes give 1.19x there, so the margins below should hold within 10%.
+// Speedup over this path at 512 and 2048 rows of 4096 x 4096, 5120 x 17408 and 17408 x 5120 weights, WMMA GEMM / MMQ:
+//   Q2_K 1.4-2.4x / 1.1-1.9x, Q3_K 2.2-4.4x / 1.8-3.2x, Q4_K 1.4-2.3x / 1.2-1.7x, Q5_K 1.7-2.8x / 1.5-2.3x,
+//   IQ2_S 1.5-2.5x / 1.1-2.0x, IQ3_XXS 1.5-2.5x / 1.3-1.9x, IQ3_S 1.5-2.7x / 1.3-2.1x, IQ4_XS 1.6-2.7x / 1.4-2.1x,
+//   NVFP4 1.6-2.7x / 1.1-1.7x, Q4_0 1.0-1.5x / 0.9-1.2x, Q4_1 1.0-1.4x / 0.8-1.0x (these two only where the GEMM takes them)
+static bool mmb_generic_decode_loses(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    switch (src0->type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_NVFP4:
+            return true;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+            return ggml_cuda_should_use_wmma_gemm(src0, src1, dst, ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+        default:
+            return false;
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     if (ggml_cuda_nvfp4_is_tiled(src0)) { // [TAG_NVFP4_TILES]
         return false;
@@ -919,6 +953,7 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
     // this path Q4_0 47.3 vs 17.4 TFLOPS, Q4_K 42.1 vs 14.1, Q6_K 42.4 vs 12.3, IQ4_XS 46.2 vs 6.7; a cold 17k
     // prompt on a Qwen3.8-27B IQ4_XS 780 vs 166 t/s.
     if (quant && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) return false;
+    if (mmb_generic_decode_loses(src0, src1, dst)) return false; // [TAG_MMB_RDNA3_5]
 #endif // defined(GGML_USE_HIP)
     const bool bf16w = src0->type == GGML_TYPE_BF16 && mmb_bf16w();
     const bool f32w  = src0->type == GGML_TYPE_F32 && mmb_f32split();
@@ -934,6 +969,30 @@ bool ggml_cuda_mmb_supported_mm(const ggml_tensor * src0, const ggml_tensor * sr
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);   // mmq.cuh
+
+#if defined(GGML_USE_HIP)
+// [TAG_MMB_RDNA3_5] the same for routed experts, where this path also fuses gate, up and SwiGLU: the types that lose with the
+// fusion at 512 and at 2048 tokens. RX 7900 XT (2026-12-27), 64 experts of 768 x 2048, 8 used, gate + up + SwiGLU, speedup of the
+// separate products (int8 MMQ, NVFP4 on moe-wmma.cu) at 512 / 2048 tokens: Q3_K 4.0x / 2.1x, Q5_K 2.8x / 1.5x, IQ2_S 2.5x / 1.4x,
+// IQ3_XXS 2.8x / 1.4x, IQ3_S 2.8x / 1.5x, IQ4_XS 3.0x / 1.5x, NVFP4 2.9x / 1.6x. Those that stay win at 2048: Q4_K 1.03x / 0.72x
+// (its fusion has a decode of its own), IQ4_NL 1.19x / 0.79x, Q4_0_ROCMI4 0.83x / 0.67x, Q4_0 1.28x / 0.89x, Q6_K 1.70x / 0.95x.
+static bool mmb_generic_decode_loses_experts(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_NVFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif // defined(GGML_USE_HIP)
 
 bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
     if (!mmb_enabled()) return false;
@@ -956,6 +1015,7 @@ bool ggml_cuda_mmb_supported_mmid(const ggml_tensor * src0, const ggml_tensor * 
     // pp512 2788 -> 3507 t/s, pp2048 3457 -> 4120 (best of two).
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (GGML_CUDA_CC_IS_RDNA3_0(cc) && src0->type != GGML_TYPE_Q8_0 && ggml_cuda_should_use_mmq(src0->type, cc, T, E)) return false;
+    if (mmb_generic_decode_loses_experts(src0->type) && ggml_cuda_should_use_mmq(src0->type, cc, T, E)) return false;
 #endif // defined(GGML_USE_HIP)
     return true;
 }

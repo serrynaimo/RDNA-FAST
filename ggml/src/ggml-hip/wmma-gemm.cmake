@@ -3,14 +3,14 @@
 # the other binaries. ggml-hip loads it at run time (ggml-cuda/wmma-gemm.cu) and uses it for prompt-sized products of
 # the fork's FP4/FP6 weight types and most stock quants; without it those stay on MMQ. The configurations are tuned for
 # gfx1100 and gfx1151 only: the desktop chips gfx1101 / gfx1102 build with the gfx1100 ones, the iGPUs gfx1103 /
-# gfx1150 / gfx1152 with the gfx1151 ones (not tuned for, not measured). RDNA4 (gfx12) has other WMMA instructions.
+# gfx1150 / gfx1152 / gfx1153 with the gfx1151 ones (not tuned for, not measured). RDNA4 (gfx12) has other WMMA instructions.
 # Included from ggml-hip/CMakeLists.txt when GGML_HIP_WMMA_GEMM is ON. Needs Python 3 at configure time: the kernel
 # instances are generated from the tuned configurations by the library's own generate_config.py.
 
 set(WMMA_GEMM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../vendor/rocm_wmma_gemm")
 
 set(WMMA_GEMM_ARCHS "")
-foreach (arch gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152)
+foreach (arch gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1153)
     if ("${arch}" IN_LIST GPU_TARGETS OR "${arch}" IN_LIST AMDGPU_TARGETS OR "${arch}" IN_LIST CMAKE_HIP_ARCHITECTURES)
         list(APPEND WMMA_GEMM_ARCHS ${arch})
     endif()
