@@ -30,3 +30,5 @@ void ggml_cuda_mul_mat_id_mmb_glu(ggml_backend_cuda_context & ctx, const ggml_te
 void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
 // at context destruction: the context's MMB buffers, and the shared BF16 weight shadows once no context using MMB is left
 void ggml_cuda_mmb_release(ggml_backend_cuda_context & ctx);
+// before a buffer is freed: the shadows of the weights in it, so a later weight at the same address gets its own
+void ggml_cuda_mmb_shadow_drop(const void * base, size_t size);

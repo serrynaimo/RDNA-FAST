@@ -962,6 +962,9 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    if (ctx->owned) {
+        ggml_cuda_mmb_shadow_drop(ctx->dev_ptr, buffer->size); // [TAG_MMB_SHADOW_DROP]
+    }
     delete ctx;
 }
 

@@ -777,8 +777,9 @@ __global__ void mmb_dq_iq4nl_bf16_kernel(const uint8_t * __restrict__ W, uint16_
         o[2*w] = mmb_pack2(l0, l1); o[2*w + 1] = mmb_pack2(l2, l3); o[8 + 2*w] = mmb_pack2(h0, h1); o[8 + 2*w + 1] = mmb_pack2(h2, h3);
     }
 }
-static std::unordered_map<const void *, uint16_t *> g_mmb_shadow;
-static std::map<std::pair<const void *, const void *>, uint16_t *> g_mmb_shadow_pair;   // concat(w0, w1) along rows -> BF16 copy
+struct mmb_shadow_buf { uint16_t * p; size_t bytes; };
+static std::unordered_map<const void *, mmb_shadow_buf> g_mmb_shadow;
+static std::map<std::pair<const void *, const void *>, mmb_shadow_buf> g_mmb_shadow_pair;   // concat(w0, w1) along rows -> BF16 copy
 static size_t g_mmb_shadow_bytes = 0;
 int    mmb_shadow_mode(){ return 2; }
 bool   mmb_shadow()    { return mmb_shadow_mode() != 0; }
@@ -807,8 +808,8 @@ static bool mmb_is_row_concat(const ggml_tensor * w) {
 }
 static const uint16_t * mmb_shadow_lookup(const ggml_tensor * w) {
     std::lock_guard<std::mutex> lock(g_mmb_shadow_mutex);
-    if (w->op == GGML_OP_CONCAT) { auto it = g_mmb_shadow_pair.find({w->src[0]->data, w->src[1]->data}); return it == g_mmb_shadow_pair.end() ? nullptr : it->second; }
-    auto it = g_mmb_shadow.find(w->data); return it == g_mmb_shadow.end() ? nullptr : it->second;
+    if (w->op == GGML_OP_CONCAT) { auto it = g_mmb_shadow_pair.find({w->src[0]->data, w->src[1]->data}); return it == g_mmb_shadow_pair.end() ? nullptr : it->second.p; }
+    auto it = g_mmb_shadow.find(w->data); return it == g_mmb_shadow.end() ? nullptr : it->second.p;
 }
 
 // The kernels below are gfx11-only (see mmb_wmma_bf16); other devices keep MMQ / the BLAS path.
@@ -874,12 +875,27 @@ void ggml_cuda_mmb_release(ggml_backend_cuda_context & ctx) {
     ctx.mmb_state = nullptr;
     std::lock_guard<std::mutex> lock(g_mmb_shadow_mutex);
     if (--g_mmb_live_states > 0) return;
-    for (auto & e : g_mmb_shadow)      { if (e.second) cudaFree(e.second); }
-    for (auto & e : g_mmb_shadow_pair) { if (e.second) cudaFree(e.second); }
+    for (auto & e : g_mmb_shadow)      { cudaFree(e.second.p); }
+    for (auto & e : g_mmb_shadow_pair) { cudaFree(e.second.p); }
     g_mmb_shadow.clear();
     g_mmb_shadow_pair.clear();
     g_mmb_shadow_bytes = 0;
     g_mmb_shadow_full = false;
+}
+// [TAG_MMB_SHADOW_DROP] the memory [base, base + size) is about to be freed: drop the shadows of the weights in it. Without
+// this the next weight at the same address got the old one's copy, as long as any context that uses MMB stayed open
+// (test-backend-ops -o MUL_MAT on RDNA3.5: Q6_K and IQ4_NL with 1031 tokens wrong).
+void ggml_cuda_mmb_shadow_drop(const void * base, size_t size) {
+    std::lock_guard<std::mutex> lock(g_mmb_shadow_mutex);
+    const char * lo = (const char *) base, * hi = lo + size;
+    const auto in = [&](const void * p) { return (const char *) p >= lo && (const char *) p < hi; };
+    const auto drop = [](const mmb_shadow_buf & b) { CUDA_CHECK(cudaFree(b.p)); g_mmb_shadow_bytes -= b.bytes; g_mmb_shadow_full = false; };
+    for (auto it = g_mmb_shadow.begin(); it != g_mmb_shadow.end();) {
+        if (in(it->first)) { drop(it->second); it = g_mmb_shadow.erase(it); } else { ++it; }
+    }
+    for (auto it = g_mmb_shadow_pair.begin(); it != g_mmb_shadow_pair.end();) {
+        if (in(it->first.first) || in(it->first.second)) { drop(it->second); it = g_mmb_shadow_pair.erase(it); } else { ++it; }
+    }
 }
 uint16_t * ggml_cuda_mmb_cache_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * t, size_t n) {
     if (!mmb_enabled() || ggml_nrows(t) < mmb_min_t()) return nullptr;
@@ -1126,7 +1142,7 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
         mmb_dq_q6k_bf16_kernel<<<(unsigned) ((n / 256 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->data, buf, n / 256);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-        g_mmb_shadow[w->data] = buf; g_mmb_shadow_bytes += bytes;
+        g_mmb_shadow[w->data] = {buf, bytes}; g_mmb_shadow_bytes += bytes;
         return;
     }
     if (mmb_shadow_mode() != 1) return;               // mode 2: Q6_K only
@@ -1145,12 +1161,12 @@ void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context & ctx, const ggml_te
         mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n1 / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->src[1]->data, buf + n0, n1 / 32);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-        g_mmb_shadow_pair[{w->src[0]->data, w->src[1]->data}] = buf;
+        g_mmb_shadow_pair[{w->src[0]->data, w->src[1]->data}] = {buf, bytes};
     } else {
         mmb_dq_iq4nl_bf16_kernel<<<(unsigned) ((n / 32 + 255) / 256), 256, 0, ctx.stream()>>>((const uint8_t *) w->data, buf, n / 32);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-        g_mmb_shadow[w->data] = buf;
+        g_mmb_shadow[w->data] = {buf, bytes};
     }
     g_mmb_shadow_bytes += bytes;
 }
@@ -1181,5 +1197,6 @@ bool ggml_cuda_mmb_blk16() { return false; }
 bool ggml_cuda_hc_gate_mix(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, int, float, float) { return false; }
 void ggml_cuda_mmb_shadow_prepare(ggml_backend_cuda_context &, const ggml_tensor *) {}
 void ggml_cuda_mmb_release(ggml_backend_cuda_context &) {}
+void ggml_cuda_mmb_shadow_drop(const void *, size_t) {}
 
 #endif // defined(GGML_USE_HIP)
