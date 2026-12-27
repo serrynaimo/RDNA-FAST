@@ -254,12 +254,12 @@ switch in [Environment variables](docs/FLAGS.md#environment-variables).
 - **RDNA3.0 and RDNA4:** the residual add inside the matmul kernel in verify
   batches. RDNA3.5 keeps the separate add, as its unrolled Q8_0 kernel has no
   fused form, and decodes K-quants in floats (AMD's kernel).
-- **RDNA4, opt-in (`ROCMFPX_RDNA4_KERNELS=1`): our matrix-core kernels.**
-  Qwen4's sparse attention and its indexer, NVFP4 weights and experts, and
-  DeltaNet prompts, which are on by default on RDNA3 and RDNA3.5. RDNA4's
-  matrix instruction lays out its operands differently, so each kernel has an
-  RDNA4 version. They pass the operator tests on the RX 7900 XT with that
-  instruction emulated, but have not run on an RDNA4 card.
+- **RDNA4: our matrix-core kernels.** Qwen4's sparse attention and its indexer,
+  NVFP4 weights and experts, and DeltaNet prompts, as on RDNA3 and RDNA3.5.
+  RDNA4's matrix instruction lays out its operands differently, so each kernel
+  has an RDNA4 version. We have no RDNA4 card: they pass the operator tests on
+  the RX 7900 XT with that instruction emulated. If answers look wrong on
+  yours, set `ROCMFPX_RDNA4_KERNELS=0` and tell us.
 - **RDNA4, opt-in FP8 prompts (`ROCMFPX_FP8_GEMM=1`).** RDNA4's FP8 matrix
   cores run at twice its FP16 rate. The FP8 GEMM (after the design AMD
   describes for its RDNA4 FP8 GEMM) rounds weights and activations to E4M3 with
@@ -277,7 +277,7 @@ switch in [Environment variables](docs/FLAGS.md#environment-variables).
 
   | Model | File on an R9700 | What changes | VRAM, planned |
   |---|---|---|---:|
-  | [Muse Glimmer 1.5](docs/models/muse-glimmer-1.5.md#radeon-ai-pro-r9700) | INT4 Q4_K instead of NVFP4 | 192k, bigger prompt batches | 20 GB |
+  | [Muse Glimmer 1.5](docs/models/muse-glimmer-1.5.md#radeon-ai-pro-r9700) | NVFP4 | 192k, bigger prompt batches | 20 GB |
   | [Swift Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md#radeon-ai-pro-r9700) | Q4_K_XL | whole model in VRAM, MTP drafting | 28 GB |
   | [Swift 1.5 27B](docs/models/swift-1.5-27b.md#radeon-ai-pro-r9700) | Q4_K_M instead of IQ4_XS | 128k, 8-bit KV cache | 23.5 GB |
   | [Inkling 2 Mini](docs/models/inkling-2-mini.md#radeon-ai-pro-r9700) | NVFP4 | f16 KV cache, DFlash2 drafter | 25 GB |

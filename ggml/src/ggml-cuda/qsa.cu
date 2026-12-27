@@ -500,7 +500,7 @@ __global__ __launch_bounds__(256) void qsa3_attn_kernel(
 }
 
 // [TAG_QSA_CAPS] The QSA kernels for one attention shape on a device with compute capability cc. Both need the f16 WMMA of
-// wmma-f16.cuh (RDNA3 gfx1100..1103, RDNA3.5 gfx1150..1153, RDNA4 only with its switch), head size 256
+// wmma-f16.cuh (RDNA3 gfx1100..1103, RDNA3.5 gfx1150..1153, RDNA4), head size 256
 // and K, V of one type: f16, or q8_0 / q4_0 read from the cache in place. Decode takes any GQA (WMMA up to 16 query heads
 // per KV head, scalar beyond); the prompt kernel fills its 48 rows with 4 queries x 12 heads, 6 queries x 8 heads
 // (Qwen4-35B-A3B: 16 query heads on 2 KV heads) or 8 queries x 6 heads.

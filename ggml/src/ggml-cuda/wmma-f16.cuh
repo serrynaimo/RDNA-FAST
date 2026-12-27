@@ -10,7 +10,9 @@
 //
 // The gfx12 side was written without an RDNA4 card. -DGGML_HIP_WMMA_GFX12_EMU builds it for RDNA3 instead, with the gfx12
 // instruction put together from the gfx11 one and permlanes. That runs all of its code but the instruction itself, so
-// test-backend-ops and whole models can check it. Until somebody has run it on RDNA4 it takes ROCMFPX_RDNA4_KERNELS=1 there.
+// test-backend-ops and whole models can check it. What the instruction does is known from RDNA4 cards: the layouts above are
+// those of AMD's sample code and of llama.cpp's attention (fattn-mma-f16.cuh, tuned on gfx1201), and that attention in its
+// RDNA4 form passes its tests on an RX 7900 XT with the same emulation (2026-12-27). ROCMFPX_RDNA4_KERNELS=0 turns it off.
 
 #include "common.cuh"
 
@@ -27,7 +29,7 @@
 // does a device with compute capability cc run the kernels that are written with this header?
 static inline bool wf16_supported(const int cc) {
 #if defined(GGML_USE_HIP)
-    static const bool rdna4 = getenv("ROCMFPX_RDNA4_KERNELS") && atoi(getenv("ROCMFPX_RDNA4_KERNELS")) != 0;
+    static const bool rdna4 = !getenv("ROCMFPX_RDNA4_KERNELS") || atoi(getenv("ROCMFPX_RDNA4_KERNELS")) != 0;
     return GGML_CUDA_CC_IS_RDNA3(cc) || (rdna4 && GGML_CUDA_CC_IS_RDNA4(cc));
 #else
     GGML_UNUSED(cc);

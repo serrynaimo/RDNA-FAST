@@ -1,9 +1,11 @@
-// ROCmFPX [TAG_MOE_WMMA] routed experts at prompt batch sizes on RDNA3 / RDNA3.5 (RDNA4 with its switch, wmma-f16.cuh) as an f16 WMMA grouped GEMM.
+// ROCmFPX [TAG_MOE_WMMA] routed experts at prompt batch sizes on RDNA3, RDNA3.5 and RDNA4 as an f16 WMMA grouped GEMM (wmma-f16.cuh).
 // Learned from vulkan_tf's Inkling MoE path (2026-12-02): MMQ's int8 tiles rescale every 16/32-value block in f32
 // and stay near 20 TFLOPS on a 7900 XT, while an f16 GEMM accumulates in f32 over the whole K. Here the activations
 // are gathered per expert as f16 once, each token tile decodes its 4-bit weights to f16 in LDS (exact: an e2m1 value
 // times a ue4m3 scale is an f16 value), and v_wmma_f32_16x16x16_f16 does the rest. At prompt sizes an expert sees
 // few tokens (~32 at a 512 batch with 128 experts, top 8), so a weight tile is decoded about once per product.
+// RX 7900 XT, 2026-12-27, 64 experts of 768 x 2048, 8 used, 512 / 2048 tokens: 21.7 / 23.5 TFLOPS here, 16.4 / 15.7 on int8 MMQ,
+// which is 16% of the card's int8 rate. On RDNA4 that rate is twice the f16 one, too little to turn this around.
 #include "moe-wmma.cuh"
 #include "mmid.cuh"
 #include "wmma-f16.cuh"

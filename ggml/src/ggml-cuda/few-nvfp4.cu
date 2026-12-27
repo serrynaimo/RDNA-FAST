@@ -10,7 +10,7 @@
 // value groups of a block in a different order. That halves the decoding: half h decodes the groups 2h and 2h + 1 of a block
 // of 64 values, swaps them with the other half (v_permlanex16) and multiplies its own group first, then the other one.
 //
-// On RDNA4 (WF16_GFX12, see wmma-f16.cuh; only with its switch) a lane holds 8 values of K, the half h another 8 than the other
+// On RDNA4 (WF16_GFX12, see wmma-f16.cuh) a lane holds 8 values of K, the half h another 8 than the other
 // half, and which ones is free as long as A and B agree. So half h decodes the groups 2h and 2h + 1 as well and takes them in two
 // steps of 8 values each: as many WMMAs and codes per lane as on RDNA3, and nothing to swap.
 //
@@ -479,7 +479,8 @@ bool ggml_cuda_few_nvfp4_supported(const ggml_tensor * src0, const ggml_tensor *
     // Whole passes of Muse Glimmer 1.5 30B on an RX 7900 XT, 2026-12-24, NVFP4 / Q4_K in ms: 8 columns 30.8 / 31.5, 16 31.9 / 34.8,
     // 32 45.8 / 58.6, 64 66.4 / 92.2, 256 228 / 278. MMVQ is faster up to 3 columns, from 512 columns on the WMMA GEMM takes over
     // ([TAG_WMMA_GEMM_NVFP4]). RDNA3.5 has the same matrix cores and int8 MMQ needs the same two steps per 16 values there, so it
-    // takes this path for the same numbers of columns since 2026-12-27, without a measurement. So does RDNA4 with its switch.
+    // takes this path for the same numbers of columns since 2026-12-27, without a measurement. So does RDNA4: its int8 WMMA has
+    // twice the rate of the f16 one, but int8 MMQ is not bound by that rate (16% of it on the RX 7900 XT, see moe-wmma.cu).
     const int64_t max_cols = 511;
     if (off || !wf16_supported(cc) || src0->type != GGML_TYPE_NVFP4 || src1->ne[1] < 4 || src1->ne[1] > max_cols) {
         return false;

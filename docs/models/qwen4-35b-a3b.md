@@ -102,19 +102,18 @@ lines with:
   --spec-type "draft-mtp,ngram-map-k4v" --spec-draft-n-max 3 --spec-draft-p-min 0.6 ^
 ```
 
-MTP drafting needs a release after v1.2.14. Until then keep the `--spec-type` line of the command above.
-
 Planned VRAM: about 28 GB with MTP drafting, 26.5 GB without.
 
 - **Why MTP here.** Its drafts use experts that a 20 GB card has to leave to the CPU. Here all of them are in VRAM.
 - **Why `-ub 2048`.** No experts have to be uploaded, so larger batches should gain nothing, and 2 GB of VRAM stay
   free.
-- **Worth a try: our sparse attention.** `set ROCMFPX_RDNA4_KERNELS=1` (releases after v1.2.14) runs it on RDNA4's
-  matrix cores. Without it, long prompts lose speed with depth. It has never run on an RDNA4 card.
+- **Use v1.2.15 or later.** Earlier releases don't start with MTP drafting here. It also runs our sparse attention on
+  RDNA4's matrix cores, which keeps long prompts fast. We could test that only on the RX 7900 XT: if answers look wrong,
+  `set ROCMFPX_RDNA4_KERNELS=0` and please tell us.
 
 ## Long contexts with an 8-bit cache: page the K/V cache
 
-Experimental, off by default, in releases after v1.2.14. Qwen4 reads at most about 2,050 tokens of the context per
+Experimental, off by default, from v1.2.15 on. Qwen4 reads at most about 2,050 tokens of the context per
 layer and token, so the rest of the K/V cache can live in RAM: `--sparse-kv-vram N` keeps the parts in use in N MiB of
 VRAM. Change the cache types and add the flag:
 
@@ -147,7 +146,7 @@ RX 7900 XT 20 GB, 26 December 2026, 128k of context with an 8-bit cache, one slo
 - **320 MiB is enough.** Twice as much made long prompts 6% faster and answers no faster. The cache takes 1.5 GB of RAM
   at 128k with 8 bits.
 - **Prefer RAM.** Use the SSD only when RAM is short, on a drive with fast random reads and without NTFS compression.
-- **RDNA3 cards, or RDNA4 with the switch above.** It needs flash attention, K and V of the same type and, with several
+- **RDNA3 and RDNA4 cards only,** measured on RDNA3. It needs flash attention, K and V of the same type and, with several
   slots, `--kv-unified`; the log says why when it stays off. Not tested with images.
 
 ## What we learned

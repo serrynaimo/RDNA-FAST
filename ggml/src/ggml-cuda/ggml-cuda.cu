@@ -5714,7 +5714,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-// ROCmFPX: whether dev runs sparse flash attention without a mask (the qsa prompt kernel: RDNA3, RDNA3.5, RDNA4 with its switch).
+// ROCmFPX: whether dev runs sparse flash attention without a mask (the qsa prompt kernel: RDNA3, RDNA3.5 and RDNA4).
 // A model that drops the mask for its selected cells needs it; without it, the attention keeps the mask. Which shapes
 // and cache types the kernels take is ggml_backend_dev_qsa_caps.
 static bool ggml_backend_cuda_dev_sparse_attn_maskless(ggml_backend_dev_t dev) {

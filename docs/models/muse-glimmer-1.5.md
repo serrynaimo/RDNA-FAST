@@ -86,24 +86,21 @@ in all. Replace the `-c` and `-ctk` lines with:
 Not measured: we have no R9700, so please report what you see. Use the `gfx120X` package of a
 [release](https://github.com/serrynaimo/RDNA-FAST/releases).
 
-**Take the INT4 file here,** with 192k of context and full-size prompt batches. The other lines stay as above:
+Same files, with 192k of context and full-size prompt batches. Leave out `--no-mmproj-offload` and replace the `-c` and
+`-ctk` lines with:
 
 ```
-llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf ^
-  --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf ^
-  ...
   -c 196608 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
   -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 ^
 ```
 
 Planned VRAM: about 20 GB, plus 2 GB for the vision projector.
 
-- **Why INT4.** RDNA4 has a matrix-core kernel for checking a draft with Q4_K weights. NVFP4 falls back to 8-bit
-  integers, which took 1.7-2.1 times as long on the RX 7900 XT.
-- **Worth a try: NVFP4 with our kernels.** `set ROCMFPX_RDNA4_KERNELS=1` (releases after v1.2.14) runs NVFP4 on RDNA4's
-  matrix cores, which could make it the better file here too. It has never run on an RDNA4 card.
-- **Worth a try: faster prompts.** `set ROCMFPX_FP8_GEMM=1` sends prompts through RDNA4's FP8 matrix cores, for a
-  little accuracy. It has never run on an RDNA4 card ([flags](../FLAGS.md#environment-variables)).
+- **Use v1.2.15 or later.** It runs NVFP4 on RDNA4's matrix cores, with kernels we could test only on the RX 7900 XT. If
+  answers look wrong, `set ROCMFPX_RDNA4_KERNELS=0` and please tell us.
+- **Worth comparing: the INT4 file.** Its kernel for checking drafts was tuned on an RX 9070 XT. With it,
+  `set ROCMFPX_FP8_GEMM=1` also sends prompts through RDNA4's FP8 matrix cores, for a little accuracy
+  ([flags](../FLAGS.md#environment-variables)).
 
 ## What we learned
 

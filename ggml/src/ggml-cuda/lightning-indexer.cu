@@ -882,7 +882,7 @@ __global__ __launch_bounds__(128) void qsa_indexer_wmma16_keyreg(
 
 static bool supports_indexer4(int device, const ggml_tensor * dst) {
     const auto * q=dst->src[0], * k=dst->src[1], * w=dst->src[2], * m=dst->src[3];
-    // [TAG_QSA_RDNA3] the f16 WMMA of wmma-f16.cuh: RDNA3, RDNA3.5, and RDNA4 with its switch; 16.6 KB of LDS fits all
+    // [TAG_QSA_RDNA3] the f16 WMMA of wmma-f16.cuh: RDNA3, RDNA3.5 and RDNA4; 16.6 KB of LDS fits all
     if (!q || !k || !w || !m || !wf16_supported(ggml_cuda_info().devices[device].cc)) { return false; }
     if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_F16) ||
             w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 ||

@@ -1206,8 +1206,8 @@ static bool qwen4exp_qsa_decode_blocks(int64_t n_tokens, int64_t n_stream, int64
 }
 
 // the block selection of prompt ubatches lists -1 sentinels that only the maskless qsa kernel and the fused top-k mask
-// read; the kernel exists on RDNA3, RDNA3.5 and, with ROCMFPX_RDNA4_KERNELS=1, RDNA4, so on other cards (and when any
-// layer's device lacks it) prompts keep the masked path with the block-expanded top-k
+// read; the kernel exists on RDNA3, RDNA3.5 and RDNA4, so on other cards (and when any layer's device lacks it) prompts
+// keep the masked path with the block-expanded top-k
 static bool qwen4exp_dev_sparse_maskless(ggml_backend_dev_t dev) {
     if (dev == nullptr) {
         return false;
