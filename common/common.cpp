@@ -1796,6 +1796,13 @@ void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, lla
     }
 }
 
+void common_memory::seq_keep_path(llama_seq_id seq_id, uint32_t path) const {
+    llama_memory_seq_keep_path(llama_get_memory(ctx_tgt), seq_id, path);
+    if (ctx_dft) {
+        llama_memory_seq_keep_path(llama_get_memory(ctx_dft), seq_id, path);
+    }
+}
+
 void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora) {
     std::vector<llama_adapter_lora *> loras;
     std::vector<float> scales;
@@ -2468,6 +2475,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
+        }
+        if (t.path != 0) {
+            llama_batch_ext_set_path(res, idx, t.path);
         }
     }
 

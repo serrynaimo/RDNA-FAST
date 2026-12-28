@@ -245,6 +245,15 @@ bool llama_batch_allocr::init(
             decision_order.resize(n_tok, 0);
             decision_order[i] = batch_inp.tokens[i].decision_order;
         }
+        if (batch_inp.tokens[i].path != 0) {
+            path.resize(n_tok, 0);
+            path[i] = batch_inp.tokens[i].path;
+        }
+    }
+
+    if (!path.empty() && (!mem || !mem->get_can_tree())) {
+        LLAMA_LOG_ERROR("%s: this memory does not support a tree of continuations\n", __func__);
+        return false;
     }
 
     //
@@ -338,6 +347,7 @@ bool llama_batch_allocr::init(
             /*.output       =*/ batch.logits,
             /*.type         =*/ is_embd_vec.empty() ? nullptr : is_embd_vec.data(),
             /*.decision_order =*/ decision_order.empty() ? nullptr : decision_order.data(),
+            /*.path         =*/ path.empty() ? nullptr : path.data(),
             /*.data         =*/ {},
         };
 
@@ -563,6 +573,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.output       =*/ udata->output.data(),
         /*.type         =*/ nullptr,
         /*.decision_order =*/ nullptr,
+        /*.path         =*/ nullptr,
         /*.data         =*/ std::move(udata),
     };
 
@@ -670,9 +681,15 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
     llama_seq_id last_seq_id = -1;
 
+    // [TAG_DRAFT_TREE] trees go last: rows that share a position do not move the window of their sequence on, so until the tree
+    // ends they take cells that a sliding window cache may need for a full ubatch of another sequence
+    const bool trees_last = !sequential && !path.empty();
+
     // determine the non-overlapping sequence sets participating in this ubatch
-    for (int32_t i = 0; i < batch.n_tokens; ++i) {
-        if (used[i]) {
+    for (int32_t ii = 0; ii < batch.n_tokens*(trees_last ? 2 : 1); ++ii) {
+        const int32_t i = ii % batch.n_tokens;
+
+        if (used[i] || (trees_last && ii < batch.n_tokens && path[i] != 0)) {
             continue;
         }
 
@@ -893,6 +910,7 @@ void llama_batch_allocr::clear() {
     seq_id_unq  .clear();
     output      .clear();
     decision_order.clear();
+    path          .clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -947,6 +965,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->output    .resize(n_tokens);
     udata->type      .resize(mixed ? n_tokens : 0);
     udata->decision_order.resize(decision_order.empty() ? 0 : n_tokens);
+    udata->path          .resize(path.empty()           ? 0 : n_tokens);
 
     udata->batch_idxs = idxs;
     udata->seq_id_data.reserve(n_tokens);
@@ -983,6 +1002,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         if (!decision_order.empty()) {
             udata->decision_order[i] = decision_order[idxs[i]];
+        }
+
+        if (!path.empty()) {
+            udata->path[i] = path[idxs[i]];
         }
 
         for (int s = 0; s < udata->n_seq_id[i]; ++s) {
@@ -1029,6 +1052,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.output       =*/ udata->output.data(),
         /*.type         =*/ mixed ? udata->type.data() : nullptr,
         /*.decision_order =*/ udata->decision_order.empty() ? nullptr : udata->decision_order.data(),
+        /*.path         =*/ udata->path.empty() ? nullptr : udata->path.data(),
         /*.data         =*/ std::move(udata),
     };
 
@@ -1412,6 +1436,14 @@ bool llama_batch_ext::set_decision_order(int32_t idx, int32_t order) {
     return true;
 }
 
+bool llama_batch_ext::set_path(int32_t idx, uint32_t path) {
+    if (idx < 0 || idx >= (int32_t) tokens.size()) {
+        return false;
+    }
+    tokens[idx].path = path;
+    return true;
+}
+
 // llama_batch_ext C API
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
@@ -1482,6 +1514,10 @@ bool llama_batch_ext_set_output_logits(llama_batch_ext * batch, int32_t idx, boo
 
 bool llama_batch_ext_set_decision_order(llama_batch_ext * batch, int32_t idx, llama_decision_order order) {
     return batch->set_decision_order(idx, order);
+}
+
+bool llama_batch_ext_set_path(llama_batch_ext * batch, int32_t idx, uint32_t path) {
+    return batch->set_path(idx, path);
 }
 
 // llama_batch_compat

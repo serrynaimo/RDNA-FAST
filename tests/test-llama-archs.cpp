@@ -12,6 +12,7 @@
 #include "../src/llama-ext.h"
 #include "../src/llama-model-saver.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -1488,6 +1489,204 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// [TAG_DRAFT_TREE] Two sequences check a random tree of continuations each, in one batch, and go on from a random row of it.
+// Every row has to give what its path gives as a plain continuation. The cells of the other rows are taken again by later trees,
+// so the cells of a sequence are not in the order of their positions in the end.
+// The logits of these models hardly depend on the context: the error is relative to what other tokens on a path change
+static double check_draft_tree(llama_model * model, const std::vector<llama_token> & tokens, const size_t seed) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_prompt = 40;
+    const uint32_t n_rounds = 6;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 512;
+    ctx_params.n_seq_max       = 2;
+    ctx_params.kv_unified      = true;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+
+    llama_context_ptr ctx_ref (llama_init_from_model(model, ctx_params));
+    ctx_params.swa_full        = false; // as in the server
+    llama_context_ptr ctx_tree(llama_init_from_model(model, ctx_params));
+    if (!ctx_tree || !ctx_ref) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    llama_memory_t mem_tree = llama_get_memory(ctx_tree.get());
+    llama_memory_t mem_ref  = llama_get_memory(ctx_ref.get());
+    if (!llama_memory_can_tree(mem_tree)) {
+        return 0.0;
+    }
+
+    const auto decode = [](llama_context * ctx, common_batch & batch) {
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+    };
+    const auto append = [&](std::vector<float> & dst, llama_context * ctx, int32_t i) {
+        const float * logits = llama_get_logits_ith(ctx, i);
+        dst.insert(dst.end(), logits, logits + n_vocab);
+    };
+
+    common_batch bt(ctx_tree.get());
+    common_batch br(ctx_ref.get());
+    for (llama_seq_id s = 0; s < 2; ++s) {
+        for (uint32_t pos = 0; pos < n_prompt; ++pos) {
+            bt.add(tokens[(pos + s*17) % tokens.size()], pos, s, false);
+            br.add(tokens[(pos + s*17) % tokens.size()], pos, s, false);
+        }
+    }
+    decode(ctx_tree.get(), bt);
+    decode(ctx_ref.get(),  br);
+
+    std::mt19937 gen(seed);
+    llama_pos p0[2] = { (llama_pos) n_prompt, (llama_pos) n_prompt };
+
+    std::vector<float> res;
+    std::vector<float> ref;
+    std::vector<float> ref_leaf;
+    std::vector<float> alt_leaf;
+    for (uint32_t round = 0; round < n_rounds; ++round) {
+        struct tree_row { llama_token id; int32_t parent; int32_t depth; uint32_t path; };
+        std::vector<tree_row> trees[2];
+
+        bt.clear();
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            auto & rows = trees[s];
+            // trees of one size share a pass, others do not; the last one has all the rows a path can hold
+            const uint32_t n_rows = round + 1 == n_rounds ? 32 : 16 - (round % 2)*s*5;
+            rows.push_back({ (llama_token) (gen() % n_vocab), -1, 0, 0 });
+            while (rows.size() < n_rows) {
+                const int32_t parent = (int32_t) (gen() % rows.size());
+                rows.push_back({ (llama_token) (gen() % n_vocab), parent, rows[parent].depth + 1, 0 });
+            }
+            std::vector<int32_t> order(n_rows);
+            std::vector<int32_t> rank(n_rows);
+            for (uint32_t i = 0; i < n_rows; ++i) {
+                order[i] = (int32_t) i;
+            }
+            std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return rows[a].depth < rows[b].depth; });
+            std::vector<tree_row> sorted;
+            for (uint32_t i = 0; i < n_rows; ++i) {
+                tree_row r = rows[order[i]];
+                rank[order[i]] = (int32_t) i;
+                r.parent = r.parent < 0 ? -1 : rank[r.parent];
+                r.path   = (r.parent < 0 ? 0u : sorted[r.parent].path) | (1u << i);
+                sorted.push_back(r);
+            }
+            rows = sorted;
+            for (const auto & r : rows) {
+                bt.add(r.id, p0[s] + r.depth, s, true);
+                bt.tokens.back().path = r.path;
+            }
+        }
+        decode(ctx_tree.get(), bt);
+
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            const auto & rows = trees[s];
+            const int32_t i0 = s == 0 ? 0 : (int32_t) trees[0].size();
+            const auto chain = [&](int32_t row, bool output, bool other = false) {
+                br.clear();
+                for (int32_t i = 0; i <= row; ++i) {
+                    if (rows[row].path & (1u << i)) {
+                        br.add(other && i < row ? (rows[i].id + 1) % n_vocab : rows[i].id, p0[s] + rows[i].depth, s, output);
+                    }
+                }
+                decode(ctx_ref.get(), br);
+            };
+            const auto remove_chain = [&]() {
+                if (!llama_memory_seq_rm(mem_ref, s, p0[s], -1)) {
+                    throw std::runtime_error("failed to remove a continuation");
+                }
+            };
+            for (int32_t row = 0; row < (int32_t) rows.size(); ++row) {
+                if (std::any_of(rows.begin(), rows.end(), [&](const tree_row & r) { return r.parent == row; })) {
+                    continue; // part of a longer path
+                }
+                chain(row, true);
+                for (int32_t i = 0, k = 0; i <= row; ++i) {
+                    if (rows[row].path & (1u << i)) {
+                        append(res, ctx_tree.get(), i0 + i);
+                        append(ref, ctx_ref.get(), k++);
+                    }
+                }
+                append(ref_leaf, ctx_ref.get(), rows[row].depth);
+                remove_chain();
+                chain(row, true, true);
+                append(alt_leaf, ctx_ref.get(), rows[row].depth);
+                remove_chain();
+            }
+
+            const int32_t row = (int32_t) (gen() % rows.size());
+            chain(row, false);
+            llama_memory_seq_keep_path(mem_tree, s, rows[row].path);
+            p0[s] += rows[row].depth + 1;
+            if (llama_memory_seq_pos_max(mem_tree, s) != p0[s] - 1) {
+                throw std::runtime_error("wrong last position after a tree");
+            }
+        }
+    }
+
+    // the first sequence goes on from its saved state
+    std::vector<uint8_t> state(llama_state_seq_get_size(ctx_tree.get(), 0));
+    llama_state_seq_get_data(ctx_tree.get(), state.data(), state.size(), 0);
+    llama_memory_seq_rm(mem_tree, 0, -1, -1);
+    if (llama_state_seq_set_data(ctx_tree.get(), state.data(), state.size(), 0) == 0) {
+        throw std::runtime_error("failed to restore the state of a sequence after its trees");
+    }
+    for (llama_seq_id s = 0; s < 2; ++s) {
+        bt.clear();
+        br.clear();
+        bt.add(tokens[s], p0[s], s, true);
+        br.add(tokens[s], p0[s], s, true);
+        decode(ctx_tree.get(), bt);
+        decode(ctx_ref.get(),  br);
+        append(res, ctx_tree.get(), 0);
+        append(ref, ctx_ref.get(),  0);
+    }
+
+    // A sliding window cache has the windows of both sequences and one ubatch, and the rows of a tree that share a position do not
+    // move their window on: a ubatch of the other sequence in the same batch still has to fit
+    const uint32_t n_swa = llama_model_n_swa(model);
+    if (n_swa > 0 && 2*n_swa < 256) {
+        ctx_params.n_ctx    = 1024;
+        ctx_params.n_ubatch = 256 - 2*n_swa; // the size of the cache is a multiple of 256
+
+        std::vector<float> * dst[2] = { &res, &ref };
+        for (int plain = 0; plain < 2; ++plain) {
+            llama_context_ptr ctx(llama_init_from_model(model, ctx_params));
+            if (!ctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            common_batch b(ctx.get());
+            for (llama_seq_id s = 0; s < 2; ++s) {
+                b.clear();
+                for (uint32_t pos = 0; pos < 2*n_swa; ++pos) {
+                    b.add(tokens[(pos + s*17) % tokens.size()], pos, s, false);
+                }
+                decode(ctx.get(), b);
+            }
+            b.clear();
+            const uint32_t n_rows = plain ? 2 : 16;
+            for (uint32_t i = 0; i < n_rows; ++i) {
+                b.add(tokens[i], 2*n_swa + (i > 0), 0, true);
+                if (!plain) {
+                    b.tokens.back().path = 1u | (1u << i);
+                }
+            }
+            for (uint32_t i = 0; i < ctx_params.n_ubatch; ++i) {
+                b.add(tokens[(i + 5) % tokens.size()], 2*n_swa + i, 1, i + 1 == ctx_params.n_ubatch);
+            }
+            decode(ctx.get(), b);
+            for (const int32_t i : { 0, 1, b.size() - 1 }) {
+                append(*dst[plain], ctx.get(), i);
+            }
+        }
+    }
+
+    return nmse(ref, res) / nmse(ref_leaf, alt_leaf);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1943,6 +2142,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        if (!encode && llama_get_memory(lctx_dev) != nullptr && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double err_tree = check_draft_tree(model_and_ctx_dev.first.get(), tokens, seed);
+                            if (!(err_tree <= 1e-2)) {
+                                if (test_ok) {
+                                    status_nmse = string_format("\033[1;31mFAIL\033[0m (tree %.2e)", err_tree);
                                 }
                                 test_ok = false;
                             }

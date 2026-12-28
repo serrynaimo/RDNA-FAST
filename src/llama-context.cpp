@@ -5597,6 +5597,14 @@ llama_pos llama_memory_seq_pos_max(
     return mem->seq_pos_max(seq_id);
 }
 
+bool llama_memory_can_tree(llama_memory_t mem) {
+    return mem && mem->get_can_tree();
+}
+
+void llama_memory_seq_keep_path(llama_memory_t mem, llama_seq_id seq_id, uint32_t path) {
+    mem->seq_keep_path(seq_id, path);
+}
+
 bool llama_memory_can_shift(llama_memory_t mem) {
     if (!mem) {
         return false;

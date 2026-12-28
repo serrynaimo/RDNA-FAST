@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <memory>
 #include <random>
 #include <cinttypes>
 
@@ -984,6 +985,98 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     }
 };
 
+// [TAG_DRAFT_TREE] The tree grows from the last token: again and again it takes the token with the highest chance among those
+// that follow one of its rows. The chance of a token is the product along its path, because the target has to agree with all of it.
+void common_speculative_lattice_tree(const float * lattice, size_t stride, int32_t n_depth, int32_t top_k, int32_t n_nodes, float temp, float p_min,
+                                     llama_tokens & tokens, std::vector<uint32_t> & paths) {
+    // The drafter is surer than it is right: the odds that the target takes a candidate are scale * odds^power of the drafter's.
+    // Fitted to 1500 rounds of Muse Glimmer 1.5 at temperature 1, first position and the later ones.
+    static const double scale[2] = { 0.522, 0.362 };
+    static const double power[2] = { 0.629, 0.614 };
+
+    struct node {
+        double   chance;
+        double   chance_parent;
+        int32_t  depth;
+        int32_t  parent; // index in nodes, -1 for the last token
+        int32_t  rank;   // among its siblings, likeliest first
+        int32_t  k;      // candidate at this depth
+        std::shared_ptr<std::vector<std::pair<double, int32_t>>> siblings; // chance after the parent, candidate
+    };
+
+    std::vector<node> nodes;
+    std::vector<node> open; // the likeliest child of every row that is not in the tree yet
+
+    const auto follow = [&](double chance, int32_t parent, int32_t depth, int32_t predecessor) {
+        const float * scores = lattice + (size_t) depth * stride + top_k + (size_t) predecessor * top_k;
+        const float   peak   = *std::max_element(scores, scores + top_k);
+
+        auto siblings = std::make_shared<std::vector<std::pair<double, int32_t>>>(top_k);
+
+        double sum = 0.0;
+        for (int32_t k = 0; k < top_k; ++k) {
+            (*siblings)[k] = { std::exp((scores[k] - peak) / temp), k };
+            sum += (*siblings)[k].first;
+        }
+        for (auto & s : *siblings) {
+            const double p = std::min(s.first / sum, 1.0 - 1e-7);
+            const double o = scale[depth > 0] * std::pow(p / (1.0 - p), power[depth > 0]);
+            s.first = o / (1.0 + o);
+        }
+        std::sort(siblings->begin(), siblings->end(), [](const auto & a, const auto & b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+
+        open.push_back({ chance * (*siblings)[0].first, chance, depth, parent, 0, (*siblings)[0].second, siblings });
+    };
+
+    follow(1.0, -1, 0, 0);
+
+    n_nodes = std::min(n_nodes, 31); // a path has 32 bits, one is the last token
+
+    while ((int32_t) nodes.size() < n_nodes && !open.empty()) {
+        auto best = std::max_element(open.begin(), open.end(), [](const node & a, const node & b) { return a.chance < b.chance; });
+        if (best->chance < p_min) {
+            break;
+        }
+
+        nodes.push_back(*best);
+
+        if (best->rank + 1 < top_k) {
+            const auto & next = (*best->siblings)[++best->rank];
+            best->chance = best->chance_parent * next.first;
+            best->k      = next.second;
+        } else {
+            open.erase(best);
+        }
+
+        const node cur = nodes.back();
+        if (cur.depth + 1 < n_depth) {
+            follow(cur.chance, (int32_t) nodes.size() - 1, cur.depth + 1, cur.k);
+        }
+    }
+
+    // rows in the order of their positions
+    std::vector<int32_t> order(nodes.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        order[i] = (int32_t) i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return nodes[a].depth < nodes[b].depth; });
+
+    std::vector<uint32_t> path(nodes.size());
+
+    tokens.clear();
+    paths.clear();
+    for (size_t i = 0; i < order.size(); ++i) {
+        const node & n = nodes[order[i]];
+
+        path[order[i]] = (n.parent < 0 ? 1u : path[n.parent]) | (1u << (i + 1));
+
+        tokens.push_back((llama_token) lattice[(size_t) n.depth * stride + n.k]);
+        paths.push_back(path[order[i]]);
+    }
+}
+
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
@@ -1025,6 +1118,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<std::vector<llama_pos>> keep_wins;
 
     bool    is_dflash2     = false;
+    bool    can_tree       = false; // [TAG_DRAFT_TREE] draft the likeliest tree instead of one chain
     bool    is_mrope       = false;
     int32_t selector_top_k = 0;
 
@@ -1204,6 +1298,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         LOG_INF("%s: - target features of check passes on the device: %s\n", __func__, dev_rows ? "yes" : "no");
 
+        const char * env_tree = getenv("ROCMFPX_DFLASH_TREE");
+        can_tree = is_lattice && (!env_tree || atoi(env_tree) != 0) &&
+            llama_memory_can_tree(llama_get_memory(ctx_tgt)) && llama_memory_can_tree(llama_get_memory(ctx_dft));
+        if (is_lattice) {
+            LOG_INF("%s: - drafts are trees: %s\n", __func__, can_tree ? "yes" : "no");
+        }
+
         // DFlash2 (and DSpine) read their lattice from h_nextn and never consume raw logits.
         // [TAG_INKLING_DSPARK] the markov context is read back from h_nextn at every injected row
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_lattice && !is_lilicorr && !has_markov_context);
@@ -1322,10 +1423,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
         const bool    on_dev   = dev_rows && llama_embeddings_layer_inp_on_dev(ctx_tgt);
 
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_beg[seq_id] < 0) {
-                continue;
+        // [TAG_DRAFT_TREE] trees go last, they take cells that a prompt may need, see llama_batch_allocr::split_equal()
+        std::vector<llama_seq_id> seq_ids;
+        for (const bool tree : { false, true }) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] >= 0 && (batch_in.tokens[i_batch_beg[seq_id]].path != 0) == tree) {
+                    seq_ids.push_back(seq_id);
+                }
             }
+        }
+
+        for (const llama_seq_id seq_id : seq_ids) {
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
 
             // an M-RoPE image pins all its rows to one position, so a windowed draft
@@ -1385,6 +1493,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     } else {
                         batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                     }
+                    batch_inject.tokens.back().path = batch_in.tokens[i_batch_beg[seq_id] + offset + i].path;
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
@@ -1529,6 +1638,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // DFlash2, DSpine and LiliCorr greedily walk the candidate lattice.
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+
+                if (can_tree && dp.paths) {
+                    const int32_t n_nodes = dp.n_max > 0 ? std::min(dp.n_max, n_block_tokens - 1) : n_block_tokens - 1;
+                    common_speculative_lattice_tree(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, n_block_tokens - 1, selector_top_k,
+                            n_nodes, dp.temp > 0.0f ? dp.temp : 1.0f, params.p_min, result, *dp.paths);
+                    if (result.size() < (size_t) params.n_min) {
+                        result.clear();
+                        dp.paths->clear();
+                    }
+                    continue;
+                }
 
                 // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
                 const bool sample = is_lattice && params.probabilistic && dp.result_q;
@@ -3985,7 +4105,7 @@ void common_speculative_draft(common_speculative * spec) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
                 auto & dp = dparams[seq_id];
 
-                if (dp.prompt == nullptr || dp.result == nullptr || dp.result->empty() || dp.result_q != nullptr) {
+                if (dp.prompt == nullptr || dp.result == nullptr || dp.result->empty() || dp.result_q != nullptr || (dp.paths && !dp.paths->empty())) {
                     continue;
                 }
 

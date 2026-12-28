@@ -106,6 +106,10 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // [TAG_DRAFT_TREE] see llama_batch_ext_set_path()
+    virtual bool get_can_tree() const { return false; }
+    virtual void seq_keep_path(llama_seq_id /*seq_id*/, uint32_t /*path*/) { GGML_ABORT("this memory holds no tree"); }
+
     //
     // ops
     //

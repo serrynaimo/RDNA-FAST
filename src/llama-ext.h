@@ -154,6 +154,18 @@ enum llama_decision_order {
 // The embeddings output has one value per entry: row i is the score of option i
 LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
 
+// [TAG_DRAFT_TREE] The last entries of a sequence can be a tree of alternative continuations instead of one: at most 32
+// rows, row 0 its root, parents before their children and in the order of their positions. An entry carries its path: bit r is
+// set if row r is on the way from the root to it, itself included. It attends to the sequence before the root and to its path.
+// The rows stay in the memory with their path until llama_memory_seq_keep_path().
+LLAMA_API bool llama_batch_ext_set_path(struct llama_batch_ext * batch, int32_t idx, uint32_t path);
+
+// true if this memory can hold such a tree
+LLAMA_API bool llama_memory_can_tree(llama_memory_t mem);
+
+// ends the tree of seq_id: the rows in path become normal cells of the sequence, the others are removed
+LLAMA_API void llama_memory_seq_keep_path(llama_memory_t mem, llama_seq_id seq_id, uint32_t path);
+
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 

@@ -729,6 +729,46 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return result;
 }
 
+int32_t common_draft_tree_next(const llama_tokens & draft, const std::vector<uint32_t> & paths, int32_t row, llama_token id) {
+    const uint32_t path = row == 0 ? 1 : paths[row - 1];
+
+    // children come after their parent. The row itself must not match: its path plus its own bit is its path
+    for (size_t i = row; i < draft.size(); ++i) {
+        if (draft[i] == id && paths[i] == (path | (1u << (i + 1)))) {
+            return (int32_t) i + 1;
+        }
+    }
+
+    return -1;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<uint32_t> & paths, std::vector<int32_t> & rows, bool grammar_first) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    GGML_ASSERT(paths.size() == draft.size() && draft.size() < 32);
+
+    std::vector<llama_token> result;
+
+    rows.clear();
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    int32_t row = 0;
+
+    while (row >= 0) {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[row], grammar_first);
+
+        common_sampler_accept(gsmpl, id, true);
+
+        result.push_back(id);
+        rows.push_back(row);
+
+        // the token goes on after an EOG as the next one to decode, like any token that is not in the draft
+        row = llama_vocab_is_eog(vocab, id) ? -1 : common_draft_tree_next(draft, paths, row, id);
+    }
+
+    return result;
+}
+
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     for (size_t k = 0; k < n; ++k) {
         if (data[k].id == id) {

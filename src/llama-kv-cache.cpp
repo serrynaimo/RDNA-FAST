@@ -638,6 +638,26 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     return true;
 }
 
+bool llama_kv_cache::get_can_tree() const {
+    // the PLE n-gram hash looks up the tokens before a row by position, which a tree has more than once
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    return !other && hparams.ple_n_heads == 0;
+}
+
+void llama_kv_cache::seq_keep_path(llama_seq_id seq_id, uint32_t path) {
+    GGML_ASSERT(!other && seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    auto & head  = v_heads[seq_to_stream[seq_id]];
+
+    // as in seq_rm()
+    const uint32_t new_head = cells.seq_keep_path(seq_id, path);
+
+    if (new_head != cells.size() && new_head < head) {
+        head = new_head;
+    }
+}
+
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -1557,6 +1577,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             cells.pos_set(idx, ubatch.pos[i]);
 
+            if (ubatch.path) {
+                cells.path_set(idx, ubatch.path[i]);
+            }
+
             if (ubatch.is_pos_2d() || ubatch.token || hparams.ple_n_heads > 0) {
                 llama_kv_cell_ext ext;
 
@@ -2265,6 +2289,11 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
                             idxs.push_back(j);
                         }
                     }
+                }
+
+                // [TAG_DRAFT_TREE] the rows of other branches; none is more than 32 positions before a row of its tree
+                if (ubatch->path && p0 + 32 >= seq_pos_min[seq_id] && cells.is_off_path(jc, ubatch->path[iq])) {
+                    goto skip;
                 }
 
                 if (causal) {

@@ -81,6 +81,10 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash (DFlash2 only) sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
+    // [TAG_DRAFT_TREE] set it to allow a draft that is a tree: the path of every drafted token (see llama_batch_ext_set_path();
+    // row 0 is id_last, row i + 1 the i-th token). Stays empty if the draft is a chain
+    std::vector<uint32_t> * paths = nullptr;
+
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
@@ -99,6 +103,12 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // whose every layer looks back n_swa positions then reads only the rows within n_swa of one of these points.
 void common_speculative_set_prompt_states(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end,
                                           const std::vector<llama_pos> & pos_saved);
+
+// [TAG_DRAFT_TREE] the likeliest tree of n_nodes tokens in a lattice of n_depth positions, each `stride` floats after the last:
+// top_k token ids, then for every candidate of the position before (the first one at position 0) the scores of the top_k
+// it ends early when no token is left with a chance of p_min
+void common_speculative_lattice_tree(const float * lattice, size_t stride, int32_t n_depth, int32_t top_k, int32_t n_nodes, float temp, float p_min,
+                                     llama_tokens & tokens, std::vector<uint32_t> & paths);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);

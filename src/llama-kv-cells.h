@@ -70,6 +70,7 @@ public:
     void resize(uint32_t n) {
         pos.resize(n);
         ext.resize(n);
+        path.resize(n);
         shift.resize(n);
         seq.resize(n);
 
@@ -150,6 +151,7 @@ public:
 
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
+            res.path[j] = path[idx];
             res.seq[j] = seq[idx];
 
             assert(shift[idx] == 0);
@@ -169,6 +171,7 @@ public:
 
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
+            res.path[j] = path[idx];
             res.seq[j] = seq[idx];
 
             assert(shift[idx] == 0);
@@ -198,6 +201,7 @@ public:
 
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
+            path[idx] = other.path[j];
             seq[idx] = other.seq[j];
 
             if (pos[idx] != -1) {
@@ -229,6 +233,7 @@ public:
 
             pos[idx] = other.pos[j];
             ext[idx] = other.ext[j];
+            path[idx] = other.path[j];
             seq[idx] = other.seq[j];
 
             if (pos[idx] != -1) {
@@ -468,9 +473,57 @@ public:
         assert(pos[i] == -1);
         assert(seq[i].none());
 
-        pos[i] = p;
+        pos[i]  = p;
+        path[i] = 0;
 
         used.insert(i);
+    }
+
+    // [TAG_DRAFT_TREE] the path of a cell that is a row of a tree, 0 for a normal cell, see llama_batch_ext_set_path()
+    void path_set(uint32_t i, uint32_t p) {
+        assert(pos[i] != -1);
+
+        path[i] = p;
+    }
+
+    // is cell i outside the path of a row? the highest bit of its path is the cell itself: parents come first
+    bool is_off_path(uint32_t i, uint32_t row_path) const {
+        uint32_t p = path[i];
+
+        if (p == 0) {
+            return false;
+        }
+
+        while (p & (p - 1)) {
+            p &= p - 1;
+        }
+
+        return (row_path & p) == 0;
+    }
+
+    // the tree of seq_id becomes a normal part of it: its cells outside row_path are removed
+    // return the lowest index of a cell that becomes empty, or size() if none does
+    uint32_t seq_keep_path(llama_seq_id seq_id, uint32_t row_path) {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        uint32_t res = size();
+
+        // no cell of the sequence comes after the tree
+        std::vector<uint32_t> rows;
+        for (auto it = seq_pos[seq_id].rbegin(); it != seq_pos[seq_id].rend() && path[it->second] != 0; ++it) {
+            rows.push_back(it->second);
+        }
+
+        for (const uint32_t i : rows) {
+            if (!is_off_path(i, row_path)) {
+                path[i] = 0;
+            } else if (seq_rm(i, seq_id)) {
+                res = std::min(res, i);
+            }
+        }
+
+        return res;
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -536,6 +589,9 @@ private:
 
     // stores extra info per cell
     std::vector<llama_kv_cell_ext> ext;
+
+    // [TAG_DRAFT_TREE] see path_set(), only valid for used cells
+    std::vector<uint32_t> path;
 
     // this array accumulates any applied shifts to the pos array since the last reset_shift() call
     // this is used to queue multiple updates to the pos array, which in the end can be applied in one go:

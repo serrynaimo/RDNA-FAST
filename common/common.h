@@ -1142,6 +1142,7 @@ struct common_memory {
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+    void seq_keep_path(llama_seq_id seq_id, uint32_t path) const; // see llama_memory_seq_keep_path()
 };
 
 //
@@ -1161,6 +1162,7 @@ struct common_batch {
         std::vector<llama_seq_id> seq_ids_extra; // see add_seq()
         int32_t      decision_order = 0; // see llama_batch_ext_set_decision_order()
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        uint32_t     path = 0; // see llama_batch_ext_set_path()
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i

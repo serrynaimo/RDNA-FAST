@@ -65,6 +65,9 @@ public:
 
     bool get_can_shift() const override;
 
+    bool get_can_tree() const override;
+    void seq_keep_path(llama_seq_id seq_id, uint32_t path) override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;

@@ -28,6 +28,7 @@
 #include "../../src/llama-ext.h" // staging API: llama_kv_lanes_enabled
 
 #include <algorithm>
+#include <bitset>
 #include <limits>
 #include <cstddef>
 #include <cinttypes>
@@ -172,6 +173,7 @@ struct server_batch {
         bool is_prompt; // for stats tracking
         int32_t decision_order = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
+        uint32_t path = 0; // [TAG_DRAFT_TREE] see llama_batch_ext_set_path()
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -265,6 +267,7 @@ struct server_batch {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
             }
             view.tokens.back().decision_order = t.decision_order;
+            view.tokens.back().path = t.path;
         }
     }
 };
@@ -309,6 +312,9 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+
+    // [TAG_DRAFT_TREE] if spec_draft is a tree: the path of each token, see common_speculative_draft_params::paths
+    std::vector<uint32_t> spec_draft_paths;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -484,6 +490,7 @@ struct server_slot {
         if (can_speculate()) {
             spec_draft.clear();
             spec_draft_q.clear();
+            spec_draft_paths.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -700,9 +707,19 @@ struct server_slot {
 
             auto pos0 = prompt.tokens.pos_next();
 
-            add_ok &= batch.add(id, sampled, pos0++, true, false);
-            for (auto token : spec_draft) {
-                add_ok &= batch.add(this->id, token, pos0++, true, false);
+            if (!spec_draft_paths.empty()) {
+                // [TAG_DRAFT_TREE] a token is as many positions after the last one as there are rows on its path
+                GGML_ASSERT(spec_draft_paths.size() == spec_draft.size());
+                for (size_t i = 0; i <= spec_draft.size(); i++) {
+                    const uint32_t path = i == 0 ? 1 : spec_draft_paths[i - 1];
+                    add_ok &= batch.add(id, i == 0 ? sampled : spec_draft[i - 1], pos0 + (llama_pos) std::bitset<32>(path).count() - 1, true, false);
+                    batch.tokens.back().path = path;
+                }
+            } else {
+                add_ok &= batch.add(id, sampled, pos0++, true, false);
+                for (auto token : spec_draft) {
+                    add_ok &= batch.add(this->id, token, pos0++, true, false);
+                }
             }
         }
 
@@ -4690,6 +4707,7 @@ private:
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
+                    slot.spec_draft_paths.clear();
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -4720,6 +4738,7 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .paths    = */ common_speculative_get_synth_probs(spec.get()).empty() ? &slot.spec_draft_paths : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
@@ -5908,6 +5927,18 @@ private:
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                } else if (!slot.spec_draft_paths.empty()) {
+                    // [TAG_DRAFT_TREE] keep the rows that the target followed, on both sides
+                    std::vector<int32_t> rows;
+                    accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_paths, rows);
+
+                    slot.mem.seq_keep_path(slot.id, rows.back() == 0 ? 1 : slot.spec_draft_paths[rows.back() - 1]);
+
+                    std::vector<int32_t> i_rows;
+                    for (const int32_t row : rows) {
+                        i_rows.push_back(spec_i_batch[row]);
+                    }
+                    spec_i_batch = std::move(i_rows);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {

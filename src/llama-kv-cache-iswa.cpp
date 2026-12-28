@@ -260,6 +260,15 @@ bool llama_kv_cache_iswa::get_can_shift() const {
            kv_base->get_size() == kv_swa->get_size();
 }
 
+bool llama_kv_cache_iswa::get_can_tree() const {
+    return kv_base->get_can_tree() && kv_swa->get_can_tree();
+}
+
+void llama_kv_cache_iswa::seq_keep_path(llama_seq_id seq_id, uint32_t path) {
+    kv_base->seq_keep_path(seq_id, path);
+    kv_swa ->seq_keep_path(seq_id, path);
+}
+
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);
