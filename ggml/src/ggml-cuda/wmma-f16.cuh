@@ -1,7 +1,7 @@
 #pragma once
 
 // ROCmFPX [TAG_WMMA_F16] The 16 x 16 x 16 WMMA with f16 factors and f32 sums, C = A * B^T, for the kernels that lay out their
-// data themselves (qsa, lightning-indexer, moe-wmma, few-nvfp4, gated_delta_net): one source for gfx11 (RDNA3, RDNA3.5) and
+// data themselves (qsa, lightning-indexer, moe-wmma, few-nvfp4, few-bf16, gated_delta_net): one source for gfx11 (RDNA3, RDNA3.5) and
 // gfx12 (RDNA4), whose instructions split the matrices differently over a wave32:
 //   A and B: lane l holds values of row l%16, gfx11 all 16 of them (both halves of the wave the same), gfx12 only the
 //            values [8*(l/16), 8*(l/16) + 8)
@@ -87,8 +87,10 @@ static __device__ __forceinline__ uint32_t wf16_other(const uint32_t v) {
     return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, true, false);
 }
 
+template <bool bf16 = false>
 static __device__ __forceinline__ wf16_sums wf16_mma_gfx12_emu(const wf16_frag a, const wf16_frag b, const wf16_sums c) {
-    typedef _Float16 half16 __attribute__((ext_vector_type(16)));
+    typedef _Float16 half16  __attribute__((ext_vector_type(16)));
+    typedef short    short16 __attribute__((ext_vector_type(16)));
     const int h = (__builtin_amdgcn_mbcnt_lo(~0u, 0u) >> 4) & 1;
     const auto both = [&](const wf16_frag f) {
         const wf16_u32x4 u = __builtin_bit_cast(wf16_u32x4, f);
@@ -117,7 +119,11 @@ static __device__ __forceinline__ wf16_sums wf16_mma_gfx12_emu(const wf16_frag a
         const float r1 = v/4 == 1 ? own[(2*v + 1) % 8]   : other[(2*v + 1) % 8];   // h == 1
         s[v] = h ? r1 : r0;
     }
-    s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(both(a), both(b), s);
+    if constexpr (bf16) {
+        s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(__builtin_bit_cast(short16, both(a)), __builtin_bit_cast(short16, both(b)), s);
+    } else {
+        s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(both(a), both(b), s);
+    }
 #pragma unroll
     for (int v = 0; v < 8; ++v) {
         own[v]   = s[v];
@@ -148,6 +154,28 @@ static __device__ __forceinline__ S wf16_mma(const V a, const V b, const S c) {
 #elif defined(RDNA3)
     return __builtin_bit_cast(S, __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
         __builtin_bit_cast(wf16_frag, a), __builtin_bit_cast(wf16_frag, b), __builtin_bit_cast(wf16_sums, c)));
+#else
+    GGML_UNUSED(a);
+    GGML_UNUSED(b);
+    NO_DEVICE_CODE;
+    return c;
+#endif // defined(RDNA4)
+}
+
+// the same with bf16 factors, V: any vector type with the bits of the WF16_NK values of a lane
+template <typename V, typename S>
+static __device__ __forceinline__ S wf16_mma_bf16(const V a, const V b, const S c) {
+    typedef short wf16_bits __attribute__((ext_vector_type(WF16_NK)));
+    static_assert(sizeof(V) == sizeof(wf16_bits) && sizeof(S) == sizeof(wf16_sums), "unexpected operands");
+#if defined(RDNA4)
+    return __builtin_bit_cast(S, __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+        __builtin_bit_cast(wf16_bits, a), __builtin_bit_cast(wf16_bits, b), __builtin_bit_cast(wf16_sums, c)));
+#elif defined(WF16_GFX12)
+    return __builtin_bit_cast(S, wf16_mma_gfx12_emu<true>(
+        __builtin_bit_cast(wf16_frag, a), __builtin_bit_cast(wf16_frag, b), __builtin_bit_cast(wf16_sums, c)));
+#elif defined(RDNA3)
+    return __builtin_bit_cast(S, __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+        __builtin_bit_cast(wf16_bits, a), __builtin_bit_cast(wf16_bits, b), __builtin_bit_cast(wf16_sums, c)));
 #else
     GGML_UNUSED(a);
     GGML_UNUSED(b);

@@ -14648,6 +14648,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32,   64, 13, 4608, {3, 2}, {2, 2}));
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 1024, 600, 2304, {1, 1}, {1, 1}));
+    // [TAG_FEW_BF16] the bf16 WMMA kernel: one and two groups of 16 columns and parts of them, a number of rows that 16 does not
+    // divide, fewer steps of 64 values than two rounds of the 8 warps, src1 in [0, 1]
+    for (int64_t n : {3, 4, 8, 13, 16, 17, 30, 32, 33}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1664, n, 6656, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  250, n, 1088, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_BF16, GGML_TYPE_F32, 1000, 16, 4096, {1, 1}, {1, 1}));
     // [TAG_NVFP4_TILES] all kernels of the tiled layout: 1 and 2 columns, a part of 16, groups of 16 and mixes of them, prompt
     // batches, for big and small matrices, an odd number of blocks of 64 values and of tiles of 16 rows, one block
     for (int64_t n : {1, 2, 3, 4, 8, 9, 16, 17, 32, 33, 48, 64, 100, 128, 200, 256, 300, 512, 1000}) {
@@ -16663,6 +16670,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             for (int64_t n : {1, 2, 3, 4, 5, 6, 8, 9, 12, 16, 32, 64, 128, 192, 256, 384, 1024}) {
                 test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
             }
+        }
+    }
+    // ROCmFPX [TAG_FEW_BF16]: the BF16 matrices of Muse Glimmer 1.5's drafter at the widths of a draft block (one and two slots), and
+    // one of 109 MB, which does not repeat out of the Infinity Cache
+    for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{1664, 6656}, {256, 6656}, {8192, 6656}}) {
+        for (int64_t n : {4, 8, 12, 14, 16, 24, 32, 48}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
         }
     }
     // ROCmFPX: the MMQ "fallback" kernels (weight rows not a multiple of the 64-row tile: 17400 rows) of the types whose

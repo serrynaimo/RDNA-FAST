@@ -1,4 +1,5 @@
 #include "hc-mix.cuh"
+#include "few-bf16.cuh"
 #include "few-nvfp4.cuh"
 #include "idx-relu-sum.cuh"
 #include "mmb.cuh"
@@ -2432,6 +2433,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+        return;
+    }
+    if (ggml_cuda_few_bf16_supported(src0, src1, dst, cc)) {   // [TAG_FEW_BF16]
+        ggml_cuda_mul_mat_few_bf16(ctx, src0, src1, dst);
         return;
     }
     // GGML_CUDA_DQ_MMV / GGML_CUDA_DQ_Q6K (unset = arch default, 0 = off, non-zero = on)
