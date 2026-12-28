@@ -61,6 +61,10 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         "[ARGS]",
     };
 
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_USER, "[INST]" },
+    };
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
