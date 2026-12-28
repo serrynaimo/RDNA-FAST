@@ -1133,6 +1133,30 @@ static void test_compat(testing & t) {
         llama_ubatch ub = ba.split_simple(2);
         t.assert_equal("ubatch uses the encoder stride", 6.0f, ub.embd[n_embd_enc]);
     });
+
+    // [TAG_LAYER_INP_DEV] the entries of a DFlash draft whose target features are a row of a device buffer
+    t.test("state_row_only", [&](testing & t) {
+        batch_builder bb(3, nullptr, 4, 1, /*n_vocab*/ 10, 6);
+        for (int i = 0; i < 3; ++i) {
+            const llama_pos pos = 10 + i;
+            const int32_t   idx = bb.b.add_token(0);
+            t.assert_true(bb.b.set_token_pos(idx, &pos));
+            t.assert_true(bb.b.set_token_state_row(idx, 5 - i));
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        llama_ubatch ub = ba.split_simple(3);
+        t.assert_true("neither tokens nor embeddings", ub.token == nullptr && ub.embd == nullptr);
+        t.assert_equal((size_t) 3, ub.data->embd_state_row.size());
+        for (int i = 0; i < 3; ++i) {
+            t.assert_equal("row", 5 - i, ub.data->embd_state_row[i]);
+            t.assert_equal("position", 10 + i, ub.pos[i]);
+        }
+
+        t.assert_true(bb.b.set_token_id(1, 1));
+        t.assert_true("no mix with tokens", !ba.init(bb.b, vocab, false));
+    });
 }
 
 static void test_mtp_embd_width(testing & t) {

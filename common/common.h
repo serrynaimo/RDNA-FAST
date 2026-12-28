@@ -1206,6 +1206,10 @@ struct common_batch {
     // pos points to n_pos positions
     int32_t add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output);
 
+    // add an entry of a DFlash draft whose target features are row `row` of the layer input device buffer of the state source
+    // context, see llama_set_embeddings_layer_inp_dev()
+    int32_t add_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id);
+
     int32_t size() const { return (int32_t) tokens.size(); }
 };
 

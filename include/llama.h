@@ -1107,6 +1107,8 @@ extern "C" {
                                      struct llama_embd   embd);
 
     // The state of entry idx is row `row` of the h_nextn device buffer of the context set with llama_set_ctx_state_src().
+    // For a DFlash draft context: the target features of entry idx, which has no token id and no embedding, are row `row` of the
+    // layer input device buffer of that context (see llama_set_embeddings_layer_inp_dev()).
     // All entries of a batch have a state row, or none.
     LLAMA_API bool llama_batch_ext_set_embd_state_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
 
@@ -1239,6 +1241,15 @@ extern "C" {
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+    // [TAG_LAYER_INP_DEV] Batches of at most n_rows entries write the input embeddings of the layers lids[0], .., lids[n_lids - 1]
+    // to a device buffer instead of host memory: row r, [n_lids*n_embd], is the entry at batch index r, one layer after the other.
+    // A context with ctx as its llama_set_ctx_state_src() can read them, see llama_batch_ext_set_embd_state_row().
+    // n_lids = 0 turns it off. Returns false if the buffer cannot be used, the rows then go to host memory.
+    LLAMA_API bool llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, const int32_t * lids, int32_t n_lids, int32_t n_rows);
+
+    // Whether the layer inputs of the last decode are in the device buffer
+    LLAMA_API bool llama_embeddings_layer_inp_on_dev(const struct llama_context * ctx);
+
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
     // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
@@ -1249,7 +1260,8 @@ extern "C" {
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
-    // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
+    // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the device buffer of ctx_src: h_nextn for an
+    // MTP context, the layer inputs for a DFlash draft.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
 

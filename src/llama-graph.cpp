@@ -184,6 +184,16 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_state_rows::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ubatch->data && ubatch->data->embd_state_row.size() == (size_t) ubatch->n_tokens);
+
+    ggml_backend_tensor_set(rows, ubatch->data->embd_state_row.data(), 0, ggml_nbytes(rows));
+}
+
+bool llm_graph_input_state_rows::can_reuse(const llm_graph_params & params) {
+    return llm_graph_params::has_state_rows(params.ubatch) && rows->ne[0] == params.ubatch.n_tokens;
+}
+
 void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -1626,7 +1636,8 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size(); ++il) {
-            if (embeddings_layer_inp[il]) {
+            // [TAG_LAYER_INP_DEV] the graph itself writes them to the device buffer then
+            if (embeddings_layer_inp[il] && params.layer_inp_dev == nullptr) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
             }
@@ -1740,6 +1751,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     hdmd             (params.hdmd),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    layer_inp_dev     (params.layer_inp_dev),
+    layer_inp_dev_lids(params.layer_inp_dev_lids),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -5193,6 +5206,63 @@ void llm_graph_context::build_h_nextn_dev() const {
     ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, h_nextn_dev->ne[0], n_tokens), inp->idxs));
 
     res->add_input(std::move(inp));
+}
+
+void llm_graph_context::build_layer_inp_dev() const {
+    if (layer_inp_dev == nullptr) {
+        return;
+    }
+
+    auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+
+    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+    ggml_set_input(inp->idxs);
+
+    const auto &  lids      = *layer_inp_dev_lids;
+    const int64_t n_embd_il = layer_inp_dev->ne[0]/(int64_t) lids.size();
+    for (size_t k = 0; k < lids.size(); ++k) {
+        ggml_tensor * src = res->t_layer_inp[lids[k]];
+        GGML_ASSERT(src != nullptr && "layer input tensor is null");
+        GGML_ASSERT(ggml_nelements(src) == n_embd_il*n_tokens);
+        if (!ggml_is_contiguous(src)) {
+            src = ggml_cont(ctx0, src);
+        }
+
+        ggml_tensor * dst = ggml_view_2d(ctx0, layer_inp_dev, n_embd_il, layer_inp_dev->ne[1], layer_inp_dev->nb[1], k*n_embd_il*sizeof(float));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd_il, n_tokens), inp->idxs));
+    }
+
+    res->add_input(std::move(inp));
+}
+
+ggml_tensor * llm_graph_context::build_inp_target_features(int64_t n_embd_features) const {
+    if (llm_graph_params::has_state_rows(ubatch)) {
+        GGML_ASSERT(h_nextn_src != nullptr && h_nextn_src->ne[0] == n_embd_features);
+
+        auto inp = std::make_unique<llm_graph_input_state_rows>();
+
+        inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->rows);
+
+        ggml_tensor * cur = ggml_get_rows(ctx0, h_nextn_src, inp->rows);
+        cb(cur, "inp_target_features", -1);
+
+        res->add_input(std::move(inp));
+
+        return cur;
+    }
+
+    auto inp = std::make_unique<llm_graph_input_embd>(n_embd_features);
+
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_features, n_tokens);
+    ggml_set_input(inp->embd);
+
+    ggml_tensor * cur = inp->embd;
+    cb(cur, "inp_target_features", -1);
+
+    res->add_input(std::move(inp));
+
+    return cur;
 }
 
 void llm_graph_context::build_sampling() const {

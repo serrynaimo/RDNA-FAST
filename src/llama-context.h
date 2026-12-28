@@ -94,6 +94,7 @@ struct llama_context {
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_h_nextn_dev() const { return h_nextn_dev; }
+    ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev.t; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -129,9 +130,14 @@ struct llama_context {
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
-    // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
+    // [TAG_LAYER_INP_DEV] layer input device buffer, see llama_set_embeddings_layer_inp_dev()
+    bool set_embeddings_layer_inp_dev(const int32_t * lids, int32_t n_lids, int32_t n_rows);
+    bool layer_inp_on_dev() const { return layer_inp_dev.n_used > 0; }
+
+    // state rows read from the device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
-    bool supports_state_row() const;
+    ggml_tensor * get_state_rows_src() const; // the buffer that the batches of this context can refer to, nullptr if none
+    bool supports_state_row() const { return get_state_rows_src() != nullptr; }
 
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
@@ -518,6 +524,22 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // [TAG_LAYER_INP_DEV] device buffer with the layer inputs of small batches, F32 [n_lids*n_embd, n_rows], row r is the token at
+    // batch index r. The events order the decodes of this context and of the reader like those of h_nextn_dev.
+    struct {
+        std::vector<int32_t>    lids;
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor *           t       = nullptr;
+        ggml_backend_dev_t      dev     = nullptr;
+        ggml_backend_t          backend = nullptr;
+        ggml_backend_event_ptr  ev_written;
+        ggml_backend_event_ptr  ev_read;
+        bool written_recorded = false;
+        bool read_recorded    = false;
+        uint32_t n_used       = 0; // rows that the last decode wrote, 0 if its layer inputs are in host memory
+    } layer_inp_dev;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

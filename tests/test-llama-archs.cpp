@@ -1088,6 +1088,265 @@ static int test_mtp_dev_rows(const llm_arch arch, const size_t seed, const float
     return 0;
 }
 
+// [TAG_LAYER_INP_DEV] the layer inputs that a DFlash draft reads: small batches write them to a device buffer, the rows of the
+// layers must be those of the host path, bigger batches still go to host memory
+static int test_layer_inp_dev(const llm_arch arch, const size_t seed, const float stdev) {
+    auto gguf = get_gguf_ctx(arch, false);
+
+    const uint32_t n_vocab = 128;
+    const uint32_t n_max   = 34;
+    const auto tokens = get_tokens(n_max + 20, n_vocab, seed);
+
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        auto model_and_ctx = get_model_and_ctx(gguf.get(), nullptr, seed, stdev, {dev});
+        llama_context * ctx = model_and_ctx.second.get();
+
+        const int32_t n_embd = llama_model_n_embd(model_and_ctx.first.get());
+        const int32_t lids[] = { 1, 0 };
+        for (const int32_t lid : lids) {
+            llama_set_embeddings_layer_inp(ctx, (uint32_t) lid, true);
+        }
+
+        const auto run = [&](uint32_t n_tokens, bool want_dev) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+            common_batch batch(ctx);
+            for (uint32_t p = 0; p < n_tokens; ++p) {
+                batch.add(tokens[p], p, 0, p == n_tokens - 1);
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("layer inputs on the device: decode failed");
+            }
+            if (llama_embeddings_layer_inp_on_dev(ctx) != want_dev) {
+                throw std::runtime_error("layer inputs on the device: rows in the wrong memory");
+            }
+            std::vector<float> r;
+            for (const int32_t lid : lids) {
+                const float * rows = llama_get_embeddings_layer_inp(ctx, (uint32_t) lid);
+                r.insert(r.end(), rows, rows + (size_t) n_tokens * n_embd);
+            }
+            const float * logits = llama_get_logits_ith(ctx, -1);
+            r.insert(r.end(), logits, logits + n_vocab);
+            return r;
+        };
+
+        const uint32_t sizes[] = { 1, 16, n_max, n_max + 20 };
+        std::vector<std::vector<float>> want;
+        for (const uint32_t n : sizes) {
+            want.push_back(run(n, false));
+        }
+        if (!llama_set_embeddings_layer_inp_dev(ctx, lids, 2, (int32_t) n_max)) {
+            std::printf("SKIP layer inputs on the device (%s) on %s: the device buffer is not available\n", llm_arch_name(arch), ggml_backend_dev_name(dev));
+            continue;
+        }
+        for (size_t s = 0; s < want.size(); ++s) {
+            const auto got = run(sizes[s], sizes[s] <= n_max);
+            if (want[s].size() != got.size() || !(nmse(want[s], got) <= 1e-12)) {
+                std::fprintf(stderr, "FAIL layer inputs on the device (%s) on %s: %u rows differ\n", llm_arch_name(arch), ggml_backend_dev_name(dev), sizes[s]);
+                return 1;
+            }
+        }
+        llama_set_embeddings_layer_inp_dev(ctx, nullptr, 0, 0);
+        if (nmse(want[1], run(sizes[1], false)) > 1e-12) {
+            std::fprintf(stderr, "FAIL layer inputs on the device (%s) on %s: turning it off\n", llm_arch_name(arch), ggml_backend_dev_name(dev));
+            return 1;
+        }
+        std::printf("PASS layer inputs on the device (%s) on %s\n", llm_arch_name(arch), ggml_backend_dev_name(dev));
+    }
+    return 0;
+}
+
+// [TAG_LAYER_INP_DEV] a small DFlash draft on a target: injecting the target features from the target's device buffer must
+// give the same drafts as gathering them in host memory
+static int test_dflash_dev_rows(const llm_arch arch_tgt, const size_t seed, const float stdev) {
+    const uint32_t n_vocab  = 128;
+    const uint32_t n_embd   = 256;
+    const uint32_t n_layer  = 2;
+    const uint32_t n_block  = 8;
+    const uint32_t n_prompt = 50; // more rows than the device buffer has
+    const uint32_t n_check  = 9;
+    const std::vector<int32_t> lids = { 1, 0 };
+
+    const std::string name = std::string("DFlash device rows (") + llm_arch_name(arch_tgt) + ")";
+
+    // the draft comes from a file: a model without one gets every optional tensor
+    gguf_context_ptr gguf(gguf_init_empty());
+    {
+        gguf_set_kv(gguf.get(), get_gguf_ctx(LLM_ARCH_DFLASH, false).get());
+        llama_model_saver ms(LLM_ARCH_DFLASH, gguf.get());
+        ms.add_kv(LLM_KV_TARGET_LAYERS,           lids);
+        ms.add_kv(LLM_KV_DFLASH_BLOCK_SIZE,       n_block);
+        ms.add_kv(LLM_KV_DFLASH_CONV_KERNEL_SIZE, uint32_t(2));
+        ms.add_kv(LLM_KV_DFLASH_CONV_GROUP_SIZE,  uint32_t(32));
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{ 1, 0 });
+    }
+    ggml_init_params ip = { /*.mem_size =*/ 16u*1024*1024, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false };
+    ggml_context_ptr ctx_w(ggml_init(ip));
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> dis(0.0f, stdev);
+    const auto add = [&](const std::string & tname, int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1) {
+        ggml_tensor * t = ggml_new_tensor_3d(ctx_w.get(), GGML_TYPE_F32, ne0, ne1, ne2);
+        ggml_set_name(t, tname.c_str());
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) {
+            ((float *) t->data)[i] = dis(gen);
+        }
+        gguf_add_tensor(gguf.get(), t);
+    };
+    const int64_t n_ff = 384;
+    add("token_embd.weight", n_embd, n_vocab);
+    add("output.weight",     n_embd, n_vocab);
+    add("output_norm.weight",     n_embd);
+    add("enc.output_norm.weight", n_embd);
+    add("fc.weight", lids.size()*n_embd, n_embd);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string blk = "blk." + std::to_string(il) + ".";
+        for (const char * n : { "attn_norm.weight", "ffn_norm.weight" }) {
+            add(blk + n, n_embd);
+        }
+        for (const char * n : { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight" }) {
+            add(blk + n, n_embd, n_embd);
+        }
+        add(blk + "ffn_gate.weight", n_embd, n_ff);
+        add(blk + "ffn_up.weight",   n_embd, n_ff);
+        add(blk + "ffn_down.weight", n_ff, n_embd);
+        for (const char * n : { "attn_conv", "ffn_conv" }) {
+            add(blk + n + "_base", n_embd, 2, 2);
+            add(blk + n + "_proj.weight", n_embd, 2*2*(n_embd/32));
+        }
+    }
+
+    auto gguf_tgt = get_gguf_ctx(arch_tgt, false);
+    const auto tokens = get_tokens(2*(n_prompt + 2*n_check), n_vocab, seed);
+
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        const char * dname = ggml_backend_dev_name(dev);
+
+        auto target = get_model_and_ctx(gguf_tgt.get(), nullptr, seed, stdev, {dev});
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 256;
+        cparams.n_seq_max       = 2;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 4;
+        cparams.n_threads_batch = 4;
+        cparams.n_ubatch        = 64;
+        llama_context_ptr ctx_tgt(llama_init_from_model(target.first.get(), cparams));
+
+        FILE * file = tmpfile();
+        if (!file || !gguf_write_to_file_ptr(gguf.get(), file, false)) {
+            std::printf("SKIP %s on %s: no temporary file\n", name.c_str(), dname);
+            if (file) {
+                fclose(file);
+            }
+            continue;
+        }
+        rewind(file);
+        llama_model_params mparams = llama_model_default_params();
+        ggml_backend_dev_t devs[] = { dev, nullptr };
+        mparams.devices           = devs;
+        mparams.progress_callback = silent_model_load_progress;
+        llama_model_ptr model_dft(llama_model_load_from_file_ptr(file, mparams));
+        fclose(file);
+        cparams.ctx_other = ctx_tgt.get();
+        llama_context_ptr ctx_dft(model_dft ? llama_init_from_model(model_dft.get(), cparams) : nullptr);
+        if (!ctx_tgt || !ctx_dft) {
+            throw std::runtime_error(name + ": failed to create the contexts");
+        }
+        for (const int32_t lid : lids) {
+            llama_set_embeddings_layer_inp(ctx_tgt.get(), (uint32_t) lid, true);
+        }
+
+        // a prompt and two check passes, each with both sequences in one batch, and a draft block per sequence after each
+        const auto run = [&](bool dev_rows) {
+            std::vector<float> r;
+            llama_memory_clear(llama_get_memory(ctx_tgt.get()), true);
+            llama_memory_clear(llama_get_memory(ctx_dft.get()), true);
+            common_batch bt(ctx_tgt.get());
+            common_batch bd(ctx_dft.get());
+            size_t n_used = 0;
+            llama_pos p0  = 0;
+            for (const uint32_t n : { n_prompt, n_check, n_check }) {
+                bt.clear();
+                for (llama_seq_id s = 0; s < 2; ++s) {
+                    for (uint32_t k = 0; k < n; ++k) {
+                        bt.add(tokens[n_used++], p0 + k, s, k == n - 1);
+                    }
+                }
+                if (llama_process(ctx_tgt.get(), LLAMA_PROCESS_TYPE_DECODE, bt.get()) != 0) {
+                    throw std::runtime_error(name + ": target decode failed");
+                }
+                const bool on_dev = llama_embeddings_layer_inp_on_dev(ctx_tgt.get());
+                if (on_dev != (dev_rows && n == n_check)) {
+                    throw std::runtime_error(name + ": rows in the wrong memory");
+                }
+                std::vector<float> feats;
+                for (llama_seq_id s = 0; s < 2; ++s) {
+                    bd.clear();
+                    if (!on_dev) {
+                        feats.resize((size_t) n * lids.size() * n_embd);
+                        for (size_t l = 0; l < lids.size(); ++l) {
+                            const float * rows = llama_get_embeddings_layer_inp(ctx_tgt.get(), (uint32_t) lids[l]);
+                            for (uint32_t k = 0; k < n; ++k) {
+                                std::memcpy(feats.data() + (k*lids.size() + l)*n_embd, rows + (size_t) (s*n + k)*n_embd, n_embd*sizeof(float));
+                            }
+                        }
+                    }
+                    for (uint32_t k = 0; k < n; ++k) {
+                        const llama_pos pos[4] = { p0 + (llama_pos) k, p0 + (llama_pos) k, p0 + (llama_pos) k, 0 };
+                        if (on_dev) {
+                            bd.add_row(s*n + k, pos, s);
+                        } else {
+                            bd.add_embd({ feats.data() + (size_t) k*lids.size()*n_embd, 1, lids.size()*n_embd }, pos, s, false);
+                        }
+                    }
+                    if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, bd.get()) != 0) {
+                        throw std::runtime_error(name + ": inject decode failed");
+                    }
+                    bd.clear();
+                    for (uint32_t k = 0; k < n_block; ++k) {
+                        bd.add(k == 0 ? tokens[n_used - 1] : 1, p0 + n + k, s, true);
+                    }
+                    if (llama_process(ctx_dft.get(), LLAMA_PROCESS_TYPE_DECODE, bd.get()) != 0) {
+                        throw std::runtime_error(name + ": draft decode failed");
+                    }
+                    for (uint32_t k = 0; k < n_block; ++k) {
+                        const float * logits = llama_get_logits_ith(ctx_dft.get(), k);
+                        r.insert(r.end(), logits, logits + n_vocab);
+                    }
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), s, p0 + n, -1);
+                }
+                p0 += n;
+            }
+            return r;
+        };
+
+        const auto want = run(false);
+        if (!llama_set_embeddings_layer_inp_dev(ctx_tgt.get(), lids.data(), (int32_t) lids.size(), 2*(n_block + 1)) ||
+            !llama_set_ctx_state_src(ctx_dft.get(), ctx_tgt.get())) {
+            std::printf("SKIP %s on %s: the device buffer is not available\n", name.c_str(), dname);
+            continue;
+        }
+        const auto got = run(true);
+        const double err = nmse(want, got);
+        // the drafts must depend on the target features at all
+        const size_t n_round = want.size()/3;
+        const double diff = nmse(std::vector<float>(want.begin(), want.begin() + n_round), std::vector<float>(want.begin() + n_round, want.begin() + 2*n_round));
+        if (!(err <= 1e-10) || !(diff > 1e-6)) {
+            std::fprintf(stderr, "FAIL %s on %s: NMSE=%g, between rounds %g\n", name.c_str(), dname, err, diff);
+            return 1;
+        }
+        llama_set_ctx_state_src(ctx_dft.get(), nullptr);
+        std::printf("PASS %s on %s (NMSE %g, between rounds %g)\n", name.c_str(), dname, err, diff);
+    }
+    return 0;
+}
+
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
@@ -1882,6 +2141,15 @@ int main(int argc, char ** argv) {
         for (const llm_arch arch : { LLM_ARCH_QWEN35, LLM_ARCH_QWEN4EXP }) {
             if (result == 0 && !arch_filter.empty() && arch_matches(arch_filter, arch)) {
                 result = test_mtp_dev_rows(arch, seed, stdev);
+            }
+        }
+        // [TAG_LAYER_INP_DEV]
+        for (const llm_arch arch : { LLM_ARCH_LLAMA, LLM_ARCH_MUSE_GLIMMER }) {
+            if (result == 0 && !arch_filter.empty() && arch_matches(arch_filter, arch)) {
+                result = test_layer_inp_dev(arch, seed, stdev);
+                if (result == 0) {
+                    result = test_dflash_dev_rows(arch, seed, stdev);
+                }
             }
         }
         return result;

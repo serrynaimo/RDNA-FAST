@@ -70,7 +70,8 @@ bool llama_batch_allocr::init(
         const bool is_tok = batch_inp.tokens[i].id != LLAMA_TOKEN_NULL;
         const bool is_emb = batch_inp.tokens[i].has_embd;
 
-        if (!is_tok && !is_emb) {
+        // [TAG_LAYER_INP_DEV] a DFlash draft takes entries that are a device row and nothing else
+        if (!is_tok && !is_emb && !has_state_row) {
             LLAMA_LOG_ERROR("%s: entry %d has neither a token id nor an embedding\n", __func__, i);
             return false;
         }
@@ -88,6 +89,11 @@ bool llama_batch_allocr::init(
         n_tok_only  += is_tok && !is_emb;
         n_embd_only += is_emb && !is_tok;
         n_both      += is_tok &&  is_emb;
+    }
+
+    if (const int32_t n_any = n_tok_only + n_embd_only + n_both; n_any != 0 && n_any != n_tok) {
+        LLAMA_LOG_ERROR("%s: entries with only a state row cannot be mixed with other entries\n", __func__);
+        return false;
     }
 
     if (n_both > 0 && n_both != n_tok) {

@@ -2417,6 +2417,12 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
     return size() - 1;
 }
 
+int32_t common_batch::add_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id) {
+    const int32_t idx = add_embd({ nullptr, 0, 0 }, pos, seq_id, false);
+    tokens[idx].state_row = row;
+    return idx;
+}
+
 llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     GGML_ASSERT(batch && "common_batch was not initialized with a context");
     GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
@@ -2438,7 +2444,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
                 GGML_ABORT("%s: failed to set the embedding of token %d at index %d\n", __func__, t.id, i);
             }
         } else {
-            idx = llama_batch_ext_add_embd(res, t.seq_id, t.embd);
+            idx = t.embd.data ? llama_batch_ext_add_embd(res, t.seq_id, t.embd) : llama_batch_ext_add(res, t.seq_id); // see add_row()
             if (idx < 0) {
                 GGML_ABORT("%s: failed to add embedding at index %d (error %d, n = %d)\n", __func__, i, idx, n);
             }

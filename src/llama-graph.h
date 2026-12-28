@@ -169,6 +169,19 @@ public:
     const int64_t n_embd_state = 0;
 };
 
+// [TAG_LAYER_INP_DEV] rows of ctx_state_src's layer input device buffer, fed from ubatch.data->embd_state_row
+class llm_graph_input_state_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_state_rows() = default;
+    virtual ~llm_graph_input_state_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * rows = nullptr; // I32 [n_batch]
+};
+
 // the batch index of each ubatch row, see llm_graph_context::build_h_nextn_dev()
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
 public:
@@ -938,7 +951,11 @@ struct llm_graph_params {
     const llama_hadamard * hdmd = nullptr;
 
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
-    ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn (DFlash draft: layer input) device buffer (read)
+
+    // [TAG_LAYER_INP_DEV] own layer input device buffer (write), nullptr if this batch goes to host memory, and its layers
+    ggml_tensor *                layer_inp_dev      = nullptr;
+    const std::vector<int32_t> * layer_inp_dev_lids = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -955,6 +972,10 @@ struct llm_graph_params {
             }
         }
         return true;
+    }
+
+    static bool has_state_rows(const llama_ubatch & ubatch) {
+        return ubatch.data && !ubatch.data->embd_state_row.empty();
     }
 
     uint32_t n_outputs;
@@ -979,7 +1000,8 @@ struct llm_graph_params {
                 (!ubatch.embd  && !other.ubatch.embd)  ||
                 (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
             ) &&
-            (!ubatch.embd_state == !other.ubatch.embd_state);
+            (!ubatch.embd_state == !other.ubatch.embd_state) &&
+            has_state_rows(ubatch) == has_state_rows(other.ubatch);
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
@@ -1033,6 +1055,7 @@ struct llm_graph_params {
             cparams.causal_attn             == other.cparams.causal_attn             &&
             h_nextn_dev == other.h_nextn_dev &&
             h_nextn_src == other.h_nextn_src &&
+            layer_inp_dev == other.layer_inp_dev &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1214,6 +1237,9 @@ struct llm_graph_context {
 
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+
+    ggml_tensor *                layer_inp_dev;
+    const std::vector<int32_t> * layer_inp_dev_lids;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1688,6 +1714,12 @@ struct llm_graph_context {
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
+
+    // [TAG_LAYER_INP_DEV] write the inputs of the layers into layer_inp_dev at their batch rows
+    void build_layer_inp_dev() const;
+
+    // the target features of the ubatch, [n_embd_features, n_tokens]: a host input, or rows of h_nextn_src
+    ggml_tensor * build_inp_target_features(int64_t n_embd_features) const;
 
     //
     // dense (out)

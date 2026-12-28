@@ -993,6 +993,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     std::vector<float> features_buf; // [n_chunk, n_embd_enc] gathered target features
 
+    // [TAG_LAYER_INP_DEV] the target features of a check pass stay on the device, the draft context reads them there
+    bool dev_rows = false;
+
     std::vector<common_sampler_ptr> smpls;
 
     // backend sampler chain per seq, attached to ctx_dft
@@ -1189,6 +1192,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // [TAG_LAYER_INP_DEV] a check pass has the last token and at most block_size drafted ones per sequence
+        const char * env_dev = getenv("ROCMFPX_DFLASH_DEV_ROWS");
+        if (!env_dev || atoi(env_dev) != 0) {
+            dev_rows = llama_set_embeddings_layer_inp_dev(ctx_tgt, target_layer_ids, (int32_t) target_layer_ids_n, (int32_t) n_seq * (block_size + 1)) &&
+                llama_set_ctx_state_src(ctx_dft, ctx_tgt);
+            if (!dev_rows) {
+                llama_set_ctx_state_src(ctx_dft, nullptr);
+                llama_set_embeddings_layer_inp_dev(ctx_tgt, nullptr, 0, 0);
+            }
+        }
+        LOG_INF("%s: - target features of check passes on the device: %s\n", __func__, dev_rows ? "yes" : "no");
+
         // DFlash2 (and DSpine) read their lattice from h_nextn and never consume raw logits.
         // [TAG_INKLING_DSPARK] the markov context is read back from h_nextn at every injected row
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_lattice && !is_lilicorr && !has_markov_context);
@@ -1197,6 +1212,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;
+        if (dev_rows) {
+            llama_set_ctx_state_src(ctx_dft, nullptr);
+            llama_set_embeddings_layer_inp_dev(this->params.ctx_tgt, nullptr, 0, 0);
+        }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
                 continue;
@@ -1301,6 +1320,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+        const bool    on_dev   = dev_rows && llama_embeddings_layer_inp_on_dev(ctx_tgt);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -1341,8 +1361,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
-                features_buf.resize((size_t) n_chunk * n_embd_enc);
-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                if (!on_dev) {
+                    features_buf.resize((size_t) n_chunk * n_embd_enc);
+                }
+                for (uint32_t k = 0; k < target_layer_ids_n && !on_dev; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
                     if (!layer) {
                         GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
@@ -1358,7 +1380,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 for (int32_t i = 0; i < n_chunk; ++i) {
                     const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
-                    batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    if (on_dev) {
+                        batch_inject.add_row(i_batch_beg[seq_id] + offset + i, pos_arr, seq_id);
+                    } else {
+                        batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    }
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {

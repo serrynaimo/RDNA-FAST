@@ -1465,6 +1465,18 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
 
     GGML_ASSERT(lid < embd_layer_inp.size() && embd_layer_inp[lid].has_data());
 
+    // [TAG_LAYER_INP_DEV] a caller that wants them here after all
+    const auto & d = layer_inp_dev;
+    for (size_t k = 0; k < d.lids.size() && d.n_used > 0; ++k) {
+        if (d.lids[k] == (int32_t) lid) {
+            const size_t nbytes = d.t->nb[1]/d.lids.size();
+            for (uint32_t r = 0; r < d.n_used; ++r) {
+                ggml_backend_tensor_get(d.t, (char *) embd_layer_inp[lid].data + r*nbytes, r*d.t->nb[1] + k*nbytes, nbytes);
+            }
+            break;
+        }
+    }
+
     return embd_layer_inp[lid].data;
 }
 
@@ -1804,6 +1816,71 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     return true;
 }
 
+// [TAG_LAYER_INP_DEV]
+bool llama_context::set_embeddings_layer_inp_dev(const int32_t * lids, int32_t n_lids, int32_t n_rows) {
+    synchronize();
+
+    auto & d = layer_inp_dev;
+
+    d = {};
+
+    if (lids == nullptr || n_lids <= 0 || n_rows <= 0) {
+        return true;
+    }
+
+    // __func__ inside the lambda would be "operator()"
+    const char * func = __func__;
+    auto fail = [&](const char * why) {
+        LLAMA_LOG_WARN("%s: %s, extracting the layer inputs to host memory\n", func, why);
+        d = {};
+        return false;
+    };
+
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return fail("the model is split by tensors");
+    }
+    for (int32_t k = 0; k < n_lids; ++k) {
+        if (lids[k] < 0 || lids[k] >= (int32_t) cparams.embeddings_layer_inp.size() || !cparams.embeddings_layer_inp[lids[k]]) {
+            return fail("a layer is not enabled");
+        }
+    }
+
+    d.dev     = model.dev_output();
+    d.backend = d.dev ? backend_from_dev(d.dev) : nullptr;
+    if (d.backend == nullptr) {
+        return fail("no device backend for the model output");
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    d.ctx.reset(ggml_init(params));
+
+    d.t = ggml_new_tensor_2d(d.ctx.get(), GGML_TYPE_F32, (int64_t) n_lids*model.hparams.n_embd, n_rows);
+    ggml_set_name(d.t, "layer_inp_dev");
+
+    d.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(d.ctx.get(), ggml_backend_dev_buffer_type(d.dev)));
+    if (!d.buf) {
+        return fail("failed to allocate the layer input device buffer");
+    }
+
+    d.ev_written.reset(ggml_backend_event_new(d.dev));
+    d.ev_read   .reset(ggml_backend_event_new(d.dev));
+    // the CPU computes synchronously, see h_nextn_dev_alloc()
+    if ((!d.ev_written || !d.ev_read) && ggml_backend_dev_type(d.dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return fail("the device has no events");
+    }
+
+    d.lids.assign(lids, lids + n_lids);
+
+    LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB\n", __func__,
+            ggml_backend_buffer_name(d.buf.get()), ggml_backend_buffer_get_size(d.buf.get())/1024.0/1024.0);
+
+    return true;
+}
+
 bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
     if (cparams.ctx_state_src != ctx_src) {
         sched_need_reserve = true;
@@ -1812,27 +1889,36 @@ bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
     return supports_state_row();
 }
 
-bool llama_context::supports_state_row() const {
-    // the MTP graphs read the rows, see llm_graph_context::build_inp_embd_state()
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
-        return false;
+ggml_tensor * llama_context::get_state_rows_src() const {
+    if (cparams.ctx_state_src == nullptr) {
+        return nullptr;
     }
 
-    // the rows replace the host state rows, so they must have the width the graph takes for those
-    const ggml_tensor * src = cparams.ctx_state_src ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
-    if (src == nullptr || src->ne[0] != (int64_t) llama_batch_ext_select_n_embd_state(cparams.ctx_type, model.hparams)) {
-        return false;
+    // the MTP graphs read the rows of h_nextn, see llm_graph_context::build_inp_embd_state(), those of a DFlash draft the layer
+    // inputs, see llm_graph_context::build_inp_target_features()
+    // the rows replace host rows, so they must have the width the graph takes for those
+    ggml_tensor * src   = nullptr;
+    int64_t       width = 0;
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        src   = cparams.ctx_state_src->get_h_nextn_dev();
+        width = llama_batch_ext_select_n_embd_state(cparams.ctx_type, model.hparams);
+    } else if (model.arch == LLM_ARCH_DFLASH) {
+        src   = cparams.ctx_state_src->get_layer_inp_dev();
+        width = model.hparams.n_embd_inp_enc();
+    }
+    if (src == nullptr || src->ne[0] != width) {
+        return nullptr;
     }
 
     // one of our backends must be able to read the buffer
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
     for (const auto & backend : backends) {
         if (ggml_backend_supports_buft(backend.get(), buft)) {
-            return true;
+            return src;
         }
     }
 
-    return false;
+    return nullptr;
 }
 
 void llama_context::set_nextn_layer_offset(int32_t offset) {
@@ -2468,9 +2554,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const bool has_state_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].state_row >= 0;
     if (has_state_row && !supports_state_row()) {
-        LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
+        LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context or DFlash draft and a device buffer in ctx_state_src)\n", __func__);
         return -1;
     }
+    // MTP reads the rows beside the tokens, a DFlash draft instead of them
+    if (has_state_row) {
+        const bool mtp = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        for (const auto & tok : batch_inp.tokens) {
+            if ((tok.id != LLAMA_TOKEN_NULL || tok.has_embd) != mtp) {
+                LLAMA_LOG_ERROR("%s: %s\n", __func__, mtp ? "an entry has a state row, but no token id and no embedding" :
+                        "an entry of a DFlash draft has both target features and a token id or an embedding");
+                return -1;
+            }
+        }
+    }
+
+    layer_inp_dev.n_used = 0;
 
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
@@ -2639,7 +2738,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // ordering for the h_nextn device buffer: the reader waits on the host for the rows of the last target decode,
     // the writer's queue waits for the reader to have consumed them before this decode overwrites them
-    llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
+    // [TAG_LAYER_INP_DEV] the same for the layer input device buffer, whose reader is a DFlash draft
+    llama_context * layer_src     = has_state_row && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ? cparams.ctx_state_src : nullptr;
+    llama_context * state_src     = has_state_row && !layer_src ? cparams.ctx_state_src : nullptr;
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
@@ -2652,6 +2753,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+    if (layer_src) {
+        if (layer_src->layer_inp_dev.written_recorded) {
+            ggml_backend_event_synchronize(layer_src->layer_inp_dev.ev_written.get());
+        } else {
+            layer_src->synchronize();
+        }
+    }
+    layer_inp_dev.n_used = layer_inp_dev.t != nullptr && n_tokens_all <= (uint32_t) layer_inp_dev.t->ne[1] ? n_tokens_all : 0;
+    if (layer_inp_on_dev() && layer_inp_dev.read_recorded) {
+        ggml_backend_event_wait(layer_inp_dev.backend, layer_inp_dev.ev_read.get());
     }
 
     do {
@@ -2857,6 +2969,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (state_backend && state_src->ev_h_nextn_read) {
             ggml_backend_event_record(state_src->ev_h_nextn_read.get(), state_backend);
             state_src->ev_h_nextn_read_recorded = true;
+        } else {
+            synchronize();
+        }
+    }
+    if (layer_inp_on_dev() && layer_inp_dev.ev_written) {
+        ggml_backend_event_record(layer_inp_dev.ev_written.get(), layer_inp_dev.backend);
+        layer_inp_dev.written_recorded = true;
+    }
+    if (layer_src) {
+        ggml_backend_t reader = backend_from_dev(layer_src->layer_inp_dev.dev);
+        if (reader && layer_src->layer_inp_dev.ev_read) {
+            ggml_backend_event_record(layer_src->layer_inp_dev.ev_read.get(), reader);
+            layer_src->layer_inp_dev.read_recorded = true;
         } else {
             synchronize();
         }
@@ -3086,6 +3211,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, const llama_ubatch & ubatch, size_t token_offset, size_t n_tokens) {
+    if (layer_inp_on_dev()) {
+        return false; // [TAG_LAYER_INP_DEV] the graph wrote them to the device buffer, see build_layer_inp_dev()
+    }
+
     // [TAG_DFLASH_PREFILL_WINDOW] the runs [begin, end) of rows the caller reads; tensor-split backends require a zero
     // source offset, so they copy every row
     std::vector<std::pair<size_t, size_t>> runs;
@@ -3398,7 +3527,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // [TAG_MTP_DEV_ROWS] an MTP draft context that reads its state rows from the target's h_nextn device buffer runs
     // its catch-up, the prompt-sized shape, with those rows: reserve that graph instead of the one with a host state input
-    if (n_tokens > n_seqs && supports_state_row()) {
+    if (n_tokens > n_seqs && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && supports_state_row()) {
         ubatch.data->embd_state_row.assign(ubatch.n_tokens, 0);
     }
 
@@ -3461,7 +3590,9 @@ llm_graph_params llama_context::graph_params(
         /*.prec_policy =*/ &model.prec_policy,
         /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
-        /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.h_nextn_src   =*/ get_state_rows_src(),
+        /*.layer_inp_dev      =*/ layer_inp_on_dev() ? layer_inp_dev.t : nullptr,
+        /*.layer_inp_dev_lids =*/ &layer_inp_dev.lids,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -5242,6 +5373,14 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+bool llama_set_embeddings_layer_inp_dev(llama_context * ctx, const int32_t * lids, int32_t n_lids, int32_t n_rows) {
+    return ctx->set_embeddings_layer_inp_dev(lids, n_lids, n_rows);
+}
+
+bool llama_embeddings_layer_inp_on_dev(const llama_context * ctx) {
+    return ctx->layer_inp_on_dev();
 }
 
 void llama_set_embeddings_layer_inp_rows(llama_context * ctx, llama_seq_id seq_id, llama_pos pos_tail, const llama_pos * wins, int32_t n_wins) {

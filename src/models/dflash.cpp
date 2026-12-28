@@ -1283,16 +1283,8 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
 
     // KV cache injection
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd) {
-        auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
-
-        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
-        ggml_set_input(inp->embd);
-
-        ggml_tensor * inp_target = inp->embd;
-        cb(inp_target, "inp_target_features", -1);
-
-        res->add_input(std::move(inp));
+    if (ubatch.embd || (llm_graph_params::has_state_rows(ubatch) && !ubatch.token)) {
+        ggml_tensor * inp_target = build_inp_target_features(n_embd_inp);
 
         // write one layer's injected K/V to its (sub-)cache
         const auto store_kv = [&](ggml_tensor * Kcur, ggml_tensor * Vcur, int il) {
@@ -1701,16 +1693,8 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
 
     // KV cache injection: fused target features from the encoder
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd) {
-        auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
-
-        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
-        ggml_set_input(inp->embd);
-
-        ggml_tensor * inp_target = inp->embd;
-        cb(inp_target, "inp_target_features", -1);
-
-        res->add_input(std::move(inp));
+    if (ubatch.embd || (llm_graph_params::has_state_rows(ubatch) && !ubatch.token)) {
+        ggml_tensor * inp_target = build_inp_target_features(n_embd_inp);
 
         // fuse the target features through the encoder
         if (model.fc_norm) {
