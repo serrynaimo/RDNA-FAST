@@ -15,13 +15,13 @@ formats) and [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 - **Faster agent loops than LM Studio on the same card.** Leveraging ROCm 10
   and weeks of kernel optimization for maximum performance. With Muse Glimmer
-  1.5, a scripted two-agent session finishes in 87 s instead of 136 s, and
-  code edits run up to 8.8x faster.
+  1.5, a scripted two-agent session finishes in 81 s instead of 136 s, and
+  code edits run up to 9.5x faster.
   [Numbers](#speed)
 
 - **Fast Multi-token prediction.** Meta's DFlash-2 drafter guesses up to 15
-  tokens at a time for Muse Glimmer 1.5: code comes about 3x faster, edits up
-  to 8x. Qwen4's own MTP head drafts tokens ahead, and when an answer repeats
+  tokens at a time for Muse Glimmer 1.5: code comes about 4x faster, edits up
+  to 9x. Qwen4's own MTP head drafts tokens ahead, and when an answer repeats
   text from the prompt, n-gram drafting copies it up to 5x faster.
   DFlash2 (for Qwen3.8 and Inkling 2), DSpine and Inkling 2's DSpark drafters
   are supported too. [More](#other-cards)
@@ -78,20 +78,20 @@ called twice in between):
 
 | | LM Studio | this runtime |
 |---|---:|---:|
-| **the session, wall-clock** | **136 s** | **87 s** |
-| prefill t/s, cold 4k prompt | 804 | 1,065 |
-| prefill t/s, 4.1k new tokens at 16k depth | 680 | 1,024 |
-| prefill t/s, 3.7k new tokens at 38k depth | 558 | 900 |
-| decode t/s at 4k depth | 37.9 | 63.5 |
-| decode t/s at 16k depth | 37.3 | 56.7 |
-| decode t/s at 38k depth | 36.5 | 58.2 |
-| decode t/s, code edit that copies the prompt | 37.1 | 327.3 |
+| **the session, wall-clock** | **136 s** | **81 s** |
+| prefill t/s, cold 4k prompt | 804 | 1,053 |
+| prefill t/s, 4.1k new tokens at 16k depth | 680 | 1,013 |
+| prefill t/s, 3.7k new tokens at 38k depth | 558 | 908 |
+| decode t/s at 4k depth | 37.9 | 71.8 |
+| decode t/s at 16k depth | 37.3 | 68.6 |
+| decode t/s at 38k depth | 36.5 | 67.2 |
+| decode t/s, code edit that copies the prompt | 37.1 | 353.5 |
 
-<sub>This runtime: v1.2.14 on 25 December 2026, the
+<sub>This runtime: v1.2.16 on 28 December 2026, the
 [Muse Glimmer 1.5 recipe](docs/models/muse-glimmer-1.5.md) at `-c 163840`, so
 Meta's NVFP4 file, a q8_0 KV cache and Meta's DFlash-2 drafter, on ROCm 10.2.
-One **Run bench** of the status page: the better of its two sessions (87 and
-91 s) for each value, and the best of its three edits (137, 140 and 327 t/s).
+One **Run bench** of the status page: the better of its two sessions (81 and
+86 s) for each value, and the best of its three edits (161, 163 and 354 t/s).
 LM Studio: its ROCm llama.cpp runtime 2.89.0 on 19 December 2026 with Meta's
 `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB) at `-c 131072`, a q4_0 KV cache
 and Meta's sampling, the best of two sessions, which differed by less than 1%.
@@ -118,12 +118,13 @@ CPU, the model, Meta's drafter and 128k tokens of context stay in VRAM, about
 18.1 GB in all.
 [Details](docs/models/muse-glimmer-1.5.md#what-we-learned)
 
-Decode, 450-token answers at temperature 1, the median of nine on each side:
+Decode, answers of up to 450 tokens at temperature 1, the median of nine on each
+side:
 
 | decode t/s | LM Studio | this runtime |
 |---|---:|---:|
-| prose | 38.1 | 56.9 |
-| code | 38.0 | 129.8 |
+| prose | 38.1 | 66.8 |
+| code | 38.0 | 157.6 |
 
 ## Quick start
 
@@ -132,7 +133,7 @@ RX 7900 XT and what we learned running it.
 
 | Model | Good for | Download | Context on 20 GB | Answers | |
 |---|---|---:|---:|---:|---|
-| **Muse Glimmer 1.5** NVFP4 | Meta's dense 30B for agents and coding, with vision: trained for 4-bit weights, and Meta's drafter triples the speed of code | 21.2 GB with the projector and the drafter | 128k | 38-120 t/s | [Recipe](docs/models/muse-glimmer-1.5.md) |
+| **Muse Glimmer 1.5** NVFP4 | Meta's dense 30B for agents and coding, with vision: trained for 4-bit weights, and Meta's drafter makes code about 4x faster | 21.2 GB with the projector and the drafter | 128k | 65-160 t/s | [Recipe](docs/models/muse-glimmer-1.5.md) |
 | **Swift Qwen4 35B-A3B** Q4_K_XL | Agent work and long documents: UkisAI's fine-tune of Qwen's 35B MoE, with vision and the fastest long prompts here; thinks about half as much; needs 32 GB of RAM | 65.7 GB with the BF16 n-gram table | 128k | ~90 t/s | [Recipe](docs/models/qwen4-35b-a3b.md) |
 | **Swift 1.5 Flash-Next** Q2_0 | The most knowledge: a 125B MoE, bigger than the card; needs 32 GB of RAM | 66.5 GB | 64k | 40-65 t/s | [Recipe](docs/models/swift-1.5-flash-next.md) |
 | **Mistral 5 Nano** IQ3_XXS | Mistral's 95B MoE preview, bigger than the card: sparse attention keeps long prompts near 600 t/s; needs 32 GB of RAM | 41.4 GB | 128k | 45-55 t/s | [Recipe](docs/models/mistral-5-nano.md) |

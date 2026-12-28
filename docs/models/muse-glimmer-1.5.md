@@ -4,7 +4,7 @@
 and coding, with vision. Meta trained it for 4-bit weights. Three of every four layers look back only 2,048 tokens, so
 long prompts stay fast and a long context takes little memory.
 
-**Needs:** RDNA-FAST [v1.2.14](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.14) or later and a 20 GB card.
+**Needs:** RDNA-FAST [v1.2.16](https://github.com/serrynaimo/RDNA-FAST/releases/tag/v1.2.16) or later and a 20 GB card.
 The model, Meta's drafter and 128k tokens of context stay in VRAM, about 18.1 GB in all.
 
 ## Files
@@ -36,7 +36,6 @@ llama-server -m Muse-Glimmer-1.5-30B-NVFP4.gguf ^
   -c 131072 -np 2 --kv-unified --kv-unified-reserve 12288 --no-cache-idle-slots ^
   -ctk q8_0 -ctv q8_0 -b 2048 -ub 1024 ^
   --spec-type draft-dflash --spec-draft-n-max 15 --spec-draft-n-ubatch 256 ^
-  --spec-draft-sampling probabilistic ^
   --ctx-checkpoints 8 --checkpoint-min-step 2048 ^
   --cache-ram 0 --cache-disk D:\llama-cache --cache-disk-limit 65536 --cache-disk-checkpoints 4 ^
   --temp 1 --top-p 0.95 --top-k 64 --min-p 0 ^
@@ -47,28 +46,29 @@ llama-server -m Muse-Glimmer-1.5-30B-NVFP4.gguf ^
   recommends `high` or `xhigh` for coding and agent work. Thinking cannot be turned off.
 - **Context:** if little else uses the card, `-c 163840` fits too, with 18.35 GB. If other programs need VRAM,
   `-ctk q4_0 -ctv q4_0` saves about 0.5 GB and costs accuracy.
-- **Drafter:** it guesses up to 15 tokens at a time and Glimmer checks them in one pass. With
-  `--spec-draft-sampling probabilistic` it samples at the request's temperature, which makes answers at temperature 1
-  about 9% faster.
+- **Drafter:** it guesses 15 tokens at a time as a tree, so second and third choices are covered too, and Glimmer checks
+  them all in one pass.
 
 The sampling is Meta's recommendation. Every flag is explained in [FLAGS.md](../FLAGS.md).
 
 ## Speed
 
-RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, v1.2.14, 25 December 2026. 14 prompts at temperature 1,
-reasoning effort low, with a 4-bit KV cache at `-c 196608`; the 8-bit cache of the command is as fast.
+RX 7900 XT 20 GB, Ryzen 9 7900, 32 GB DDR5, ROCm 10.2, v1.2.16, 28 December 2026. One **Run bench** of the status page
+at temperature 1, with the command above at `-c 163840`. Code and prose are the median of nine answers, the agent and
+prompt rows the better of two sessions.
 
 | | |
 | --- | ---: |
-| Agent turns with tools, after 12k-21k tokens | 69 t/s |
-| Code | 112 t/s |
-| Code edits | 181 t/s |
-| Prose | 52 t/s |
-| 20k-token prompt | 1,184 t/s |
+| Agent answers at 4k, 16k and 38k tokens of context | 72, 69 and 67 t/s |
+| Code | 158 t/s |
+| Code edits | 161-354 t/s |
+| Prose | 67 t/s |
+| Cold 9k-token prompt | 1,045 t/s |
+| 3.7k new tokens at 38k of context | 908 t/s |
 
 Without the drafter, answers run at 37-39 t/s. A small image takes about 5 s from request to answer.
 
-In the two-agent session of the README's [Speed](../../README.md#speed) section it takes 87 s, LM Studio with the INT4
+In the two-agent session of the README's [Speed](../../README.md#speed) section it takes 81 s, LM Studio with the INT4
 file 136 s.
 
 ## RX 7900 XTX and Radeon PRO W7800
@@ -96,8 +96,8 @@ Same files, with 192k of context and full-size prompt batches. Leave out `--no-m
 
 Planned VRAM: about 20 GB, plus 2 GB for the vision projector.
 
-- **Use v1.2.15 or later.** It runs NVFP4 on RDNA4's matrix cores, with kernels we could test only on the RX 7900 XT. If
-  answers look wrong, `set ROCMFPX_RDNA4_KERNELS=0` and please tell us.
+- **NVFP4 runs on RDNA4's matrix cores**, with kernels we could test only on the RX 7900 XT. If answers look wrong,
+  `set ROCMFPX_RDNA4_KERNELS=0` and please tell us.
 - **Worth comparing: the INT4 file.** Its kernel for checking drafts was tuned on an RX 9070 XT. With it,
   `set ROCMFPX_FP8_GEMM=1` also sends prompts through RDNA4's FP8 matrix cores, for a little accuracy
   ([flags](../FLAGS.md#environment-variables)).
@@ -111,8 +111,8 @@ Planned VRAM: about 20 GB, plus 2 GB for the vision projector.
 - **Context is cheap.** The 8-bit cache takes 0.9 GB for 128k tokens, because only 13 of the 52 layers keep the whole
   conversation.
 - **Long context holds up.** A fact hidden at 21-63% of a 6k, 24k or 48k-token prompt came back every time.
-- **The drafter helps most with code and copied text.** Glimmer accepts 32-41% of the drafted tokens in code, 80% in an
-  edit and 6-19% in prose.
+- **The drafter helps most with code and copied text.** Glimmer accepts 28-59% of the drafted tokens in code, 40-96%
+  in an edit and 10-22% in prose.
 - **It always thinks a little.** At `low` a short answer reasons for up to 50 tokens, at `xhigh` a one-word question
   took 230-420. `--reasoning-budget N` caps it at N tokens.
 - **Not tested yet:** the drafter on a 24 or 32 GB card, and video input.

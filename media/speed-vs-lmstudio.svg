@@ -20,62 +20,62 @@
 <text x="64" y="217" fill="#ED1C24" font-size="17" font-weight="800" letter-spacing="2">AGENTIC SESSION</text>
 <text x="276" y="217" fill="#9A9FA8" font-size="14">wall-clock, lower is better</text>
 <text x="64" y="259" fill="#F4F4F5" font-size="17">two-agent session, 14 requests</text>
-<rect x="420" y="236" width="301.8" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
-<text x="731.8" y="250" fill="#F4F4F5" font-size="17" font-weight="800">87.0 s</text>
+<rect x="420" y="236" width="281.0" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
+<text x="711.0" y="250" fill="#F4F4F5" font-size="17" font-weight="800">81.0 s</text>
 <rect x="420" y="258" width="470.0" height="17" rx="4" fill="#5B6068"/>
 <text x="900.0" y="272" fill="#9A9FA8" font-size="15">135.5 s</text>
-<text x="1136" y="265" text-anchor="end" fill="#FF6A3D" font-size="30" font-weight="800">1.6x</text>
+<text x="1136" y="265" text-anchor="end" fill="#FF6A3D" font-size="30" font-weight="800">1.7x</text>
 <rect x="40" y="312" width="1120" height="238" rx="14" fill="#141417" stroke="#26262B"/>
 <text x="64" y="343" fill="#ED1C24" font-size="17" font-weight="800" letter-spacing="2">DECODE</text>
 <text x="157" y="343" fill="#9A9FA8" font-size="14">generated tokens per second, higher is better</text>
 <text x="64" y="385" fill="#F4F4F5" font-size="17">at 4k depth</text>
 <rect x="420" y="362" width="470.0" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
-<text x="900.0" y="376" fill="#F4F4F5" font-size="17" font-weight="800">63.5 t/s</text>
-<rect x="420" y="384" width="280.5" height="17" rx="4" fill="#5B6068"/>
-<text x="710.5" y="398" fill="#9A9FA8" font-size="15">37.9 t/s</text>
-<text x="1136" y="391" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+68%</text>
+<text x="900.0" y="376" fill="#F4F4F5" font-size="17" font-weight="800">71.8 t/s</text>
+<rect x="420" y="384" width="248.1" height="17" rx="4" fill="#5B6068"/>
+<text x="678.1" y="398" fill="#9A9FA8" font-size="15">37.9 t/s</text>
+<text x="1136" y="391" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+89%</text>
 <text x="64" y="449" fill="#F4F4F5" font-size="17">at 16k depth</text>
-<rect x="420" y="426" width="419.7" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
-<text x="849.7" y="440" fill="#F4F4F5" font-size="17" font-weight="800">56.7 t/s</text>
-<rect x="420" y="448" width="276.1" height="17" rx="4" fill="#5B6068"/>
-<text x="706.1" y="462" fill="#9A9FA8" font-size="15">37.3 t/s</text>
-<text x="1136" y="455" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+52%</text>
+<rect x="420" y="426" width="449.1" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
+<text x="879.1" y="440" fill="#F4F4F5" font-size="17" font-weight="800">68.6 t/s</text>
+<rect x="420" y="448" width="244.2" height="17" rx="4" fill="#5B6068"/>
+<text x="674.2" y="462" fill="#9A9FA8" font-size="15">37.3 t/s</text>
+<text x="1136" y="455" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+84%</text>
 <text x="64" y="513" fill="#F4F4F5" font-size="17">at 38k depth</text>
-<rect x="420" y="490" width="430.8" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
-<text x="860.8" y="504" fill="#F4F4F5" font-size="17" font-weight="800">58.2 t/s</text>
-<rect x="420" y="512" width="270.2" height="17" rx="4" fill="#5B6068"/>
-<text x="700.2" y="526" fill="#9A9FA8" font-size="15">36.5 t/s</text>
-<text x="1136" y="519" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+59%</text>
+<rect x="420" y="490" width="439.9" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
+<text x="869.9" y="504" fill="#F4F4F5" font-size="17" font-weight="800">67.2 t/s</text>
+<rect x="420" y="512" width="238.9" height="17" rx="4" fill="#5B6068"/>
+<text x="668.9" y="526" fill="#9A9FA8" font-size="15">36.5 t/s</text>
+<text x="1136" y="519" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+84%</text>
 <rect x="40" y="566" width="1120" height="238" rx="14" fill="#141417" stroke="#26262B"/>
 <text x="64" y="597" fill="#ED1C24" font-size="17" font-weight="800" letter-spacing="2">PREFILL</text>
 <text x="170" y="597" fill="#9A9FA8" font-size="14">prompt tokens per second, higher is better</text>
 <text x="64" y="639" fill="#F4F4F5" font-size="17">cold 4k prompt</text>
 <rect x="420" y="616" width="470.0" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
-<text x="900.0" y="630" fill="#F4F4F5" font-size="17" font-weight="800">1065 t/s</text>
-<rect x="420" y="638" width="354.8" height="17" rx="4" fill="#5B6068"/>
-<text x="784.8" y="652" fill="#9A9FA8" font-size="15">804 t/s</text>
-<text x="1136" y="645" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+32%</text>
+<text x="900.0" y="630" fill="#F4F4F5" font-size="17" font-weight="800">1053 t/s</text>
+<rect x="420" y="638" width="358.9" height="17" rx="4" fill="#5B6068"/>
+<text x="788.9" y="652" fill="#9A9FA8" font-size="15">804 t/s</text>
+<text x="1136" y="645" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+31%</text>
 <text x="64" y="703" fill="#F4F4F5" font-size="17">4.1k new tokens at 16k depth</text>
-<rect x="420" y="680" width="451.9" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
-<text x="881.9" y="694" fill="#F4F4F5" font-size="17" font-weight="800">1024 t/s</text>
-<rect x="420" y="702" width="300.1" height="17" rx="4" fill="#5B6068"/>
-<text x="730.1" y="716" fill="#9A9FA8" font-size="15">680 t/s</text>
-<text x="1136" y="709" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+51%</text>
+<rect x="420" y="680" width="452.1" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
+<text x="882.1" y="694" fill="#F4F4F5" font-size="17" font-weight="800">1013 t/s</text>
+<rect x="420" y="702" width="303.5" height="17" rx="4" fill="#5B6068"/>
+<text x="733.5" y="716" fill="#9A9FA8" font-size="15">680 t/s</text>
+<text x="1136" y="709" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+49%</text>
 <text x="64" y="767" fill="#F4F4F5" font-size="17">3.7k new tokens at 38k depth</text>
-<rect x="420" y="744" width="397.2" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
-<text x="827.2" y="758" fill="#F4F4F5" font-size="17" font-weight="800">900 t/s</text>
-<rect x="420" y="766" width="246.3" height="17" rx="4" fill="#5B6068"/>
-<text x="676.3" y="780" fill="#9A9FA8" font-size="15">558 t/s</text>
-<text x="1136" y="773" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+61%</text>
+<rect x="420" y="744" width="405.3" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
+<text x="835.3" y="758" fill="#F4F4F5" font-size="17" font-weight="800">908 t/s</text>
+<rect x="420" y="766" width="249.1" height="17" rx="4" fill="#5B6068"/>
+<text x="679.1" y="780" fill="#9A9FA8" font-size="15">558 t/s</text>
+<text x="1136" y="773" text-anchor="end" fill="#F4F4F5" font-size="24" font-weight="800">+63%</text>
 <rect x="40" y="820" width="1120" height="110" rx="14" fill="#141417" stroke="#26262B"/>
 <text x="64" y="851" fill="#ED1C24" font-size="17" font-weight="800" letter-spacing="2">CODE EDIT</text>
 <text x="197" y="851" fill="#9A9FA8" font-size="14">decode t/s when the answer copies the prompt (Meta&#8217;s drafter)</text>
 <text x="64" y="893" fill="#F4F4F5" font-size="17">return a file with one small change</text>
 <rect x="420" y="870" width="470.0" height="17" rx="4" fill="url(#red)" filter="url(#glow)"/>
-<text x="900.0" y="884" fill="#F4F4F5" font-size="17" font-weight="800">327.3 t/s</text>
-<rect x="420" y="892" width="53.3" height="17" rx="4" fill="#5B6068"/>
-<text x="483.3" y="906" fill="#9A9FA8" font-size="15">37.1 t/s</text>
-<text x="1136" y="899" text-anchor="end" fill="#FF6A3D" font-size="30" font-weight="800">8.8x</text>
-<text x="56" y="962" fill="#9A9FA8" font-size="13">RX 7900 XT 20 GB, 32 GB RAM, the best of two sessions. This runtime (25 December 2026): NVFP4 file, 160k context, q8_0 KV, Meta&#8217;s DFlash-2 drafter, ROCm 10.2.</text>
+<text x="900.0" y="884" fill="#F4F4F5" font-size="17" font-weight="800">353.5 t/s</text>
+<rect x="420" y="892" width="49.3" height="17" rx="4" fill="#5B6068"/>
+<text x="479.3" y="906" fill="#9A9FA8" font-size="15">37.1 t/s</text>
+<text x="1136" y="899" text-anchor="end" fill="#FF6A3D" font-size="30" font-weight="800">9.5x</text>
+<text x="56" y="962" fill="#9A9FA8" font-size="13">RX 7900 XT 20 GB, 32 GB RAM, the best of two sessions. This runtime (28 December 2026): NVFP4 file, 160k context, q8_0 KV, Meta&#8217;s DFlash-2 drafter, ROCm 10.2.</text>
 <text x="56" y="982" fill="#9A9FA8" font-size="13">LM Studio (19 December 2026): INT4 Q4_K file, 128k context, q4_0 KV, no drafter, ROCm llama.cpp runtime 2.89.0.</text>
 </svg>
