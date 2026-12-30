@@ -2668,6 +2668,7 @@ private:
         }
 
         slot.prompt.lora = slot.lora;
+        slot.prompt.first_user_end = task.params.message_spans.first_user_message_end();
 
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);

@@ -32,9 +32,14 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // [TAG_SLOT_SAVE_OTHER] where the first user message of the last request ends, -1 when not known. A request that does
+    // not share all of it is another conversation, also when the template puts the system prompt into that message
+    int32_t first_user_end = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        first_user_end = -1;
     }
 
     int n_tokens() const {
@@ -46,6 +51,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            first_user_end,
         };
     }
 
@@ -298,6 +304,10 @@ struct server_prompt_cache {
     size_t disk_min_gain = 1024;
 
     bool disk_enabled() const { return !disk_owned_path.empty(); }
+
+    // [TAG_SLOT_SAVE_OTHER] another conversation takes a slot: its state is saved only if at least this many tokens would
+    // be lost. A disk entry is not restored for a smaller gain than disk_min_gain, so it is not written for less either
+    size_t min_save_loss() const { return disk_enabled() ? disk_min_gain : 256; }
 
     size_t size() const;
 

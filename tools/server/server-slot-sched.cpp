@@ -1425,6 +1425,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(
             /*.tokens      =*/ prompt.tokens.clone(),
             /*.checkpoints =*/ prompt.checkpoints,
             /*.lora        =*/ prompt.lora,
+            /*.first_user_end =*/ prompt.first_user_end,
         },
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
@@ -2152,28 +2153,38 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                         f_sim_best, slot_prompt_similarity, f_keep);
             }
 
+            const auto & tokens  = ret->prompt->tokens;
+            const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+            const size_t n_lost  = tokens.size() - lcp_len;
+
+            // not sharing the whole first user message means this is another conversation: its predecessor is worth
+            // keeping. Otherwise the slot holds a superseded version of this very conversation - do not spend seconds
+            // writing that to disk, only look for something better.
+            const int32_t first_user_pos = task.params.message_spans.first_user_message_pos();
+            const int32_t first_user_end = ret->prompt->first_user_end;
+            const bool    is_other       = first_user_end >= 0 ? lcp_len < (size_t) first_user_end :
+                                           first_user_pos < 0 || lcp_len <= (size_t) first_user_pos + 64;
+
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
             if (f_keep < 0.5f) {
                 update_cache = true;
+            } else if (prompt_cache && first_user_end >= 0 && is_other && n_lost >= prompt_cache->min_save_loss()) {
+                // [TAG_SLOT_SAVE_OTHER] vanilla 25c79c810 (#35898): two conversations with the same long system prompt keep
+                // more than half of each other's tokens, so without this each one overwrites the other unsaved
+                update_cache = true;
+                SLT_INF(*ret, "another conversation takes the slot (lcp = %zu, %zu tokens would be lost) - saving the slot and looking for a better cache entry\n",
+                        lcp_len, n_lost);
             } else if (prompt_cache && prompt_cache->disk_enabled() && !prompt_cache->can_truncate_any()) {
                 // The slot keeps most of its tokens, but recurrent/hybrid memory and a sliding window that
                 // moved on can only keep what lies before a checkpoint. When the request diverges well past the newest
                 // usable one (an agent rewrote or compacted older history, a different
                 // conversation shares the system prompt), the slot would re-prefill from there,
                 // or from scratch - a cache entry may do much better.
-                const auto & tokens  = ret->prompt->tokens;
-                const size_t lcp_len = tokens.get_common_prefix(task.tokens);
-
-                if (lcp_len < tokens.size()) {
+                if (n_lost > 0) {
                     const int64_t ckpt_n = prompt_cache->slot_eff_tokens(*ret->prompt, lcp_len, ret->pos_min);
 
                     if (lcp_len >= (size_t) ckpt_n + prompt_cache->disk_min_gain) {
-                        // sharing nothing past the first user message means this is another
-                        // conversation: its predecessor is worth keeping. Otherwise the slot
-                        // holds a superseded version of this very conversation - do not
-                        // spend seconds writing that to disk, only look for something better.
-                        const int32_t first_user_pos = task.params.message_spans.first_user_message_pos();
-                        if (first_user_pos < 0 || lcp_len <= (size_t) first_user_pos + 64) {
+                        if (is_other) {
                             update_cache = true;
                         } else {
                             probe_cache = true;

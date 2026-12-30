@@ -1141,6 +1141,63 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+// [TAG_SLOT_SAVE_OTHER] a conversation that another one with the same system prompt replaces is saved first
+static void test_server_slot_sched_save(testing & t) {
+    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = i < n_same ? (llama_token) i : (llama_token) (seed + i);
+        }
+        return server_tokens(res, false);
+    };
+
+    server_prompt_cache cache(-1, 0);
+    cache.partial_seq_rm = true;
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    sched.prompt_cache           = &cache;
+
+    // system prompt [0, 6000), user message [6000, 7000), then answers and tool calls
+    server_prompt prompt;
+    prompt.tokens         = make_tokens(10000, 10000, 0);
+    prompt.first_user_end = 7000;
+
+    server_slot_info slot;
+    slot.id     = 0;
+    slot.prompt = &prompt;
+
+    auto plan = [&](size_t n_same, size_t n) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, n, 50000);
+        return sched.select({ slot }, task, {});
+    };
+
+    for (const int32_t n_swa : { 0, 512 }) { // the state can be cut at any point, only at its checkpoints
+        cache.n_swa = n_swa;
+        t.assert_true("other conversation, same system prompt", plan(6000, 9000).update_cache);
+        t.assert_true("other conversation, same start of the user message", plan(6900, 9000).update_cache);
+        t.assert_true("less than half is kept", plan(4000, 9000).update_cache);
+        t.assert_true("next turn", !plan(10000, 12000).update_cache);
+        t.assert_true("next turn, the last answer is sent back changed", !plan(8000, 12000).update_cache);
+        t.assert_true("the history after the first user message was rewritten", !plan(7000, 9000).update_cache);
+        prompt.first_user_end = -1;
+        t.assert_true("no message spans", !plan(6000, 9000).update_cache);
+        prompt.first_user_end = 7000;
+    }
+
+    prompt.tokens = make_tokens(6200, 6200, 0);
+    t.assert_true("too few tokens are lost", !plan(6000, 9000).update_cache);
+    prompt.tokens = make_tokens(6900, 6900, 0);
+    t.assert_true("RAM cache: enough tokens are lost", plan(6000, 9000).update_cache);
+    cache.n_swa           = 0;
+    cache.disk_owned_path = "unused"; // the disk tier restores nothing for less than disk_min_gain tokens
+    t.assert_true("disk cache: too few tokens are lost", !plan(6000, 9000).update_cache);
+    prompt.tokens = make_tokens(7100, 7100, 0);
+    t.assert_true("disk cache: enough tokens are lost", plan(6000, 9000).update_cache);
+    cache.disk_owned_path.clear();
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1159,6 +1216,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",  test_json_helpers);
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
+    t.test("server_slot_sched_save", test_server_slot_sched_save);
     t.test("server_pipe",   test_server_pipe);
     t.test("server_response_terminate", test_server_response_terminate);
     t.test("decision_escape", test_decision_escape);
