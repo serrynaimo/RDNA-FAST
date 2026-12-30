@@ -651,7 +651,8 @@ void quantize_mmq_q8_1_cuda(
 }
 
 // Stores the 4 values xi of a thread, values [iu, iu + 4) of column g in a unit of 256 values, in the column group yg of the unit, see quantize.cuh for the layouts.
-template <mmq_q8_1_ds_layout ds_layout, bool wmma>
+// q6_K: the order of the ints of Q6_K on RDNA4.
+template <mmq_q8_1_ds_layout ds_layout, bool wmma, bool q6_K = false>
 static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, int4 * yg, const int iu, const int g) {
     // the 32 values of a sub-block are held by 8 threads
     float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
@@ -674,20 +675,19 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     const int k = iu % QK8_1; // first value in sub-block
 
     if constexpr (wmma) {
-        ggml_cuda_memcpy_1<4>((int *) yg + (s*MMQ_FEW_WMMA_NCOLS + g)*8 + k/4, &q);
-        if (k == 0) {
-            int * ds = (int *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + (s*2 + g % 2)*8 + g/2;
-            if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-                *(float *) ds = d;
-            } else {
+        const int i = k/4; // int of the sub-block
 #if defined(RDNA3)
-                // [TAG_MMQ_FEW_WMMA_MINS] d as a float, the sum in the sums part
-                *(float *) ds = d;
-                ((half *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2 + 8*2*2))[g*8 + s] = __float2half(sum);
+        const int il  = i;
+        const int pos = 8*(g % 2) + g/2;
 #else
-                *(half2 *) ds = make_half2(d, sum);
+        const int il  = q6_K ? 4*((i % 4)/2) + 2*(i/4) + i % 2 : i;
+        const int pos = g;
 #endif // defined(RDNA3)
-            }
+        ggml_cuda_memcpy_1<4>((int *) yg + (s*MMQ_FEW_WMMA_NCOLS + g)*8 + il, &q);
+        if (k == 0) {
+            float * ds = (float *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + s*MMQ_FEW_WMMA_NCOLS + pos;
+            ds[0] = d;
+            ds[8*MMQ_FEW_WMMA_NCOLS] = sum;
         }
         return;
     }
@@ -704,7 +704,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
 }
 
 // Each thread quantizes 4 values of one column, see quantize.cuh for the layouts.
-template <mmq_q8_1_ds_layout ds_layout, bool wmma>
+template <mmq_q8_1_ds_layout ds_layout, bool wmma, bool q6_K = false>
 static __global__ void quantize_mmq_few_q8_1(
         const float * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int ne1, const int ne2) {
@@ -725,7 +725,7 @@ static __global__ void quantize_mmq_few_q8_1(
     if constexpr (wmma) {
         const int m = blockIdx.x % MMQ_FEW_WMMA_NCOLS; // column in group
         int4 * yg = vy + ((blockIdx.z*(ne00/QK_K) + i0/QK_K)*(gridDim.x/MMQ_FEW_WMMA_NCOLS) + blockIdx.x/MMQ_FEW_WMMA_NCOLS)*MMQ_FEW_WMMA_Q8_1_INT4;
-        quantize_mmq_few_store<ds_layout, true>(xi, yg, i0 % QK_K, m);
+        quantize_mmq_few_store<ds_layout, true, q6_K>(xi, yg, i0 % QK_K, m);
         return;
     }
 
@@ -824,7 +824,7 @@ static __global__ void quantize_mmq_few_id_q8_1(
     quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, r % MMQ_FEW_NCOLS);
 }
 
-template <bool wmma>
+template <bool wmma, bool q6_K = false>
 static void quantize_mmq_few_q8_1_launch(
         const float * x, void * vy, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
@@ -836,7 +836,7 @@ static void quantize_mmq_few_q8_1_launch(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
     switch (ds_layout) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
-            ggml_cuda_kernel_launch(quantize_mmq_few_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, wmma>, launch_params,
+            ggml_cuda_kernel_launch(quantize_mmq_few_q8_1<MMQ_Q8_1_DS_LAYOUT_D4, wmma, q6_K>, launch_params,
                 x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
@@ -855,9 +855,13 @@ void quantize_mmq_few_q8_1_cuda(
 }
 
 void quantize_mmq_few_wmma_q8_1_cuda(
-        const float * x, void * vy, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
+        const float * x, void * vy, const ggml_type type_src0, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
-    quantize_mmq_few_q8_1_launch<true>(x, vy, ds_layout, ne00, s01, s02, s03, ne1, ne2, ne3, stream);
+    if (type_src0 == GGML_TYPE_Q6_K) {
+        quantize_mmq_few_q8_1_launch<true, true>(x, vy, ds_layout, ne00, s01, s02, s03, ne1, ne2, ne3, stream);
+    } else {
+        quantize_mmq_few_q8_1_launch<true>(x, vy, ds_layout, ne00, s01, s02, s03, ne1, ne2, ne3, stream);
+    }
 }
 
 void quantize_mmq_few_id_q8_1_cuda(

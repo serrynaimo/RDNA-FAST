@@ -509,7 +509,7 @@ static void launch_mul_mat_few_nvfp4(const ggml_tensor * src0, const ggml_tensor
             (int) ne12, (int) (ne12/ne02), (int64_t) nb02, (int64_t) (nb2/sizeof(float)),
             (int) (ne13/ne03), (int64_t) nb03, (int64_t) (nb3/sizeof(float)));
     };
-    // big: 32-row tiles would give every CU at least 2 blocks, the rule of [TAG_MMQ_FEW_WMMA_NMT]
+    // big: 32-row tiles would give every CU at least 2 blocks
     const bool big = ne01*ngroups >= int64_t(nsm)*2*(2*FN_NROWS);
     if constexpr (ncg == 1) {
         if (big) {

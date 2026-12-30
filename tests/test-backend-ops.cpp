@@ -14629,13 +14629,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
-    // few-row MMQ with WMMA on RDNA3 / RDNA4 (Q4_K, Q5_K, Q6_K, IQ4_NL, up to 16 columns): the ends of the tuned column
-    // ranges, the half (<= 8 columns) and full kernel, K = 9 units (one more than the minimum) and a lm-head-like width
-    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL}) {
-        for (int64_t n : {2, 3, 5, 9, 16}) {
+    // few-row MMQ with WMMA on RDNA3 / RDNA4 (up to 16 columns): the ends of the tuned column ranges, K = 9 units (one more than
+    // the minimum), 11 (uneven over the warps) and 16, a number of rows that 16 does not divide, few rows (more warps per block
+    // on RDNA4), broadcast (src0 at any row alignment)
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4}) {
+        for (int64_t n : {2, 3, 4, 5, 6, 8, 9, 16, 17}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1000, n, 2304, {1, 1}, {1, 1}));
         }
-        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4099, 7, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4099,  7, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,   61, 13, 2816, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,   63,  9, 2304, {3, 2}, {2, 2}));
+        test_cases.emplace_back(new test_mul_mat_pos(type_a, GGML_TYPE_F32, 1000, 16, 2304, {1, 1}, {1, 1}));
     }
     // [TAG_FEW_NVFP4] the f16 WMMA kernel for NVFP4 weights: a part of 16 columns, 1, 2 and 4 groups of 16 columns and mixes of
     // them, the version for big matrices (6170 rows), 33 blocks of 64 values for 4 warps (K 2112), broadcast, src1 in [0, 1], and
@@ -16655,8 +16659,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
     // ROCmFPX: Muse Glimmer 1.5's matrices (Q4_K: FFN up/gate, down, attention output) at the widths of DFlash's check
-    // pass: up to 8 columns run the half few-row WMMA kernel, 9-16 the full one ([TAG_MMQ_FEW_WMMA_MUL24], 2026-12-19);
-    // the attention query (4096 rows) and 2048 rows around the 32-row tile threshold ([TAG_MMQ_FEW_WMMA_NMT])
+    // pass (the few-row WMMA kernel), the attention query (4096 rows) and 2048 rows
     // and the widths of an agent's tool steps (32-384 tokens), for the crossover from MMQ to the WMMA GEMM
     for (const auto & mk : std::vector<std::pair<int64_t, int64_t>>{{19968, 6656}, {6656, 19968}, {6656, 4096}, {4096, 6656}, {2048, 6656}}) {
         for (int64_t n : {8, 16, 32, 64, 128, 192, 256, 384}) {
@@ -17230,7 +17233,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // few-row MMQ (WMMA on RDNA3 / RDNA4) vs MMVQ / MMQ, the shapes of the 11-30 RDNA3.0 tuning (TAG_MMQ_FEW_RDNA3_0):
     // square, FFN-up-sized and lm-head-sized weights at 1..16, 24 and 32 columns
-    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
         for (int64_t m : {4096, 12288, 151936}) {
             for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 4096, {1, 1}, {1, 1}));
